@@ -18,6 +18,7 @@ Manual run (e.g. from a Mac when Actions is unavailable):
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -29,21 +30,27 @@ import urllib.request
 import duckdb
 
 import checks
+import tidy
 
 S3_BUCKET = "overturemaps-us-west-2"
 BATCH = 400
 
-# Everything that serves food: restaurants, casual eateries (delis, bakeries,
-# food trucks, cafes...), coffee/juice spots, and the bars that are really pubs.
+# Everything that serves food: restaurants, casual eateries (delis, bakeries, food trucks, cafes...),
+# coffee and juice spots, and bars and breweries, which are often restaurants too. tidy.serves_food()
+# then leaves out the few that aren't, like a distillery without a kitchen.
 FOOD_FILTER = """
-  taxonomy.hierarchy[1] = 'food_and_drink'
-  AND (
-    taxonomy.hierarchy[2] IN ('restaurant', 'casual_eatery', 'non_alcoholic_beverage_venue')
-    OR taxonomy.primary IN ('pub', 'irish_pub', 'gastropub', 'brewpub', 'sports_bar',
-                            'bar_and_grill_restaurant', 'beer_garden', 'tapas_bar')
-  )
+  (taxonomy.hierarchy[1] = 'food_and_drink' OR taxonomy.primary = 'pizza_delivery_service')
   AND coalesce(operating_status, 'open') = 'open'
   AND coalesce(confidence, 0) >= 0.4
+  AND names.primary IS NOT NULL
+"""
+
+
+# Restaurants that Overture has under another trade ("Tomo Sushi" as a legal service).
+OTHER_FILTER = """
+  coalesce(taxonomy.hierarchy[1], '') <> 'food_and_drink' AND coalesce(taxonomy.primary, '') <> 'pizza_delivery_service'
+  AND coalesce(operating_status, 'open') = 'open'
+  AND coalesce(confidence, 0) >= 0.6
   AND names.primary IS NOT NULL
 """
 
@@ -127,7 +134,7 @@ def box(cells: list[dict]) -> tuple[float, float, float, float]:
     return min(a for a, _ in sw), min(b for _, b in sw), max(a for a, _ in sw) + SQUARE, max(b for _, b in sw) + SQUARE
 
 
-def extract(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict]) -> list[dict]:
+def extract(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], which: str = FOOD_FILTER) -> list[dict]:
     south, west, north, east = box(cells)
     ids = ", ".join(f"({c['row']}, {c['col']})" for c in cells)
     path = f"s3://{S3_BUCKET}/release/{release}/theme=places/type=place/*"
@@ -136,7 +143,7 @@ def extract(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict]) -> 
         SELECT * FROM read_parquet('{path}', hive_partitioning = 1)
         WHERE bbox.xmin BETWEEN {west - 0.001} AND {east + 0.001}
           AND bbox.ymin BETWEEN {south - 0.001} AND {north + 0.001}
-          AND {FOOD_FILTER}
+          AND {which}
       )
       SELECT
         id,
@@ -155,34 +162,81 @@ def extract(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict]) -> 
         brand.names.primary AS brand,
         ST_Y(geometry) AS lat,
         ST_X(geometry) AS lng,
-        sources[1].dataset AS source
+        sources[1].dataset AS source,
+        left(sources[1].update_time, 10) AS updated,
+        operating_status AS status
       FROM src
       WHERE (floor(ST_Y(geometry) / {SQUARE})::INT, floor((ST_X(geometry) + 180) / {SQUARE})::INT) IN ({ids})
     """
     cur = con.execute(sql)
     cols = [d[0] for d in cur.description]
-    return [dict(zip(cols, row)) for row in cur.fetchall()]
+    rows = [dict(zip(cols, row)) for row in cur.fetchall()]
+    for r in rows:
+        r["name"] = tidy.real_name(r["name"], r["brand"], r["source"])
+    return rows if which != FOOD_FILTER else [r for r in rows if tidy.serves_food(r["name"], r["category"])]
 
 
-def run_checks(api: Api, cells: list[dict], rows: list[dict], licenses: list[dict] | None) -> None:
+def address_points(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], rows: list[dict]) -> dict:
+    """Where the places' addresses are, from Overture's address map (about 40 countries)."""
+    keys = {(k[0], k[2]) for r in rows if (k := tidy.address_key(r["address"], r["postcode"]))}
+    if not keys:
+        return {}
+    south, west, north, east = box(cells)
+    con.execute("CREATE OR REPLACE TEMP TABLE wanted AS SELECT unnest(?) AS number, unnest(?) AS zip",
+                [[k[0] for k in keys], [k[1] for k in keys]])
+    path = f"s3://{S3_BUCKET}/release/{release}/theme=addresses/type=address/*"
+    return tidy.address_points(con.execute(f"""
+      SELECT a.number, a.street, a.postcode, ST_Y(a.geometry), ST_X(a.geometry)
+      FROM read_parquet('{path}', hive_partitioning = 1) a
+      WHERE a.bbox.xmin BETWEEN {west} AND {east} AND a.bbox.ymin BETWEEN {south} AND {north}
+        AND a.number IS NOT NULL AND a.street IS NOT NULL AND a.postcode IS NOT NULL
+        AND (lower(a.number), CASE WHEN regexp_matches(a.postcode, '^[0-9]{5}') THEN left(a.postcode, 5)
+                              ELSE lower(trim(a.postcode)) END) IN (SELECT (number, zip) FROM wanted)
+    """).fetchall())
+
+
+def clean(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], rows: list[dict], listed: list) -> None:
+    """Corrects wrong spots and marks doubles."""
+    near = checks.Near(listed)
+    confirmed = {r["id"] for r in rows if near.has(checks.norm(r["name"]), r["lat"], r["lng"])}
+    points = optional("addresses", lambda: address_points(con, release, cells, rows)) or {}
+    print(f"  {tidy.fix_spots(rows, points, confirmed)} moved to their address, {tidy.mark_doubles(rows)} doubles")
+
+
+def optional(what: str, fetch):
+    """A source that is down is left out this time."""
+    try:
+        return fetch()
+    except Exception as e:
+        print(f"  {what} unavailable: {type(e).__name__}", file=sys.stderr)
+        return None
+
+
+def run_checks(api: Api, cells: list[dict], rows: list[dict], licenses: list[dict] | None, osm: tuple | None,
+               county: list | None) -> None:
     """Looks every place up elsewhere. A source that is down keeps its findings from last time."""
     ids = [c["id"] for c in cells]
+    confirmed: set[str] = set()
 
-    def save(source: str, found: list[dict]) -> None:
+    def save(source: str, find) -> None:
+        found = optional(source, find)
+        if found is None:
+            return
+        confirmed.update(f["id"] for f in found if f["result"] == "open")
         for i in range(0, max(len(found), 1), 2000):
             api.call({"action": "checks", "cells": ids, "source": source, "reset": i == 0, "rows": found[i : i + 2000]})
         n = {k: sum(f["result"] == k for f in found) for k in ("open", "closed", "lapsed")}
         print(f"  {source}: {n}")
 
-    try:
-        save("osm", checks.check_osm(rows, *checks.fetch_osm(*box(cells))))
-    except Exception as e:
-        print(f"  osm skipped: {type(e).__name__}", file=sys.stderr)
+    if osm:
+        save("osm", lambda: checks.check_osm(rows, *osm))
+    if county:
+        save("clark", lambda: checks.check_list(rows, county))
     if licenses and any((r["region"] or "").endswith("OR") for r in rows):
-        try:
-            save("olcc", checks.check_olcc(rows, licenses))
-        except Exception as e:
-            print(f"  olcc skipped: {type(e).__name__}", file=sys.stderr)
+        save("olcc", lambda: checks.check_olcc(rows, licenses))
+    save("chain", lambda: checks.check_chains(rows))
+    if osm:
+        save("old", lambda: checks.check_old(rows, confirmed))
 
 
 def main() -> int:
@@ -210,16 +264,27 @@ def main() -> int:
         except Exception as e:
             print(f"Oregon licenses unavailable: {e}", file=sys.stderr)
 
+    background = concurrent.futures.ThreadPoolExecutor(1)
     failures = 0
     for n, group in enumerate(groups, 1):
         started = time.time()
         ids = [c["id"] for c in group]
         try:
+            # The slowest part runs alongside the rest.
+            waiting = background.submit(checks.fetch_osm, *box(group))
             rows = extract(con, release, group)
+            osm = optional("osm", waiting.result)
+            county = optional("clark", checks.fetch_clark) if checks.overlaps(box(group), checks.CLARK) else None
+            listed = (osm[0] if osm else []) + (county or [])
+            if listed:
+                rows += tidy.misfiled(extract(con, release, group, OTHER_FILTER), listed)
+            clean(con, release, group, rows, listed)
+            for r in rows:
+                r["weak"] = checks.is_weak(r)
             upserted = 0
             for i in range(0, len(rows), BATCH):
                 upserted += api.call({"action": "upsert", "release": release, "rows": rows[i : i + BATCH]})["upserted"]
-            run_checks(api, group, rows, licenses)
+            run_checks(api, group, rows, licenses, osm, county)
             removed = api.call({"action": "finish", "cells": ids, "release": release})["removed"]
             print(f"block {n}: {len(group)} squares, {upserted} places, {removed} removed in {time.time() - started:.1f}s")
         except Exception as e:  # keep going with the others
