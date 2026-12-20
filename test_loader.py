@@ -4,12 +4,19 @@ import unittest
 from unittest import mock
 
 import checks
+import ingest
 import tidy
 
 
 def place(id, name, address="109 S 65th Ave", source="meta", **more):
     return {"id": id, "name": name, "address": address, "postcode": "98642", "lat": 45.8155, "lng": -122.6835, "phone": None,
             "website": None, "category": "pizza_restaurant", "source": source, "status": "open", "confidence": 0.95, **more}
+
+
+def chain_list(found):
+    """As if AllThePlaces had these spots for every chain."""
+    checks._chain_files["x"] = found
+    return mock.patch.multiple(checks, chain_files=lambda c, cc: ["x"], fetch_chain=lambda f: found)
 
 
 class Tidy(unittest.TestCase):
@@ -64,14 +71,25 @@ class Checks(unittest.TestCase):
         for weaker in ({"source": "Foursquare"}, {"status": None}, {"confidence": 0.8}):
             self.assertTrue(checks.is_weak(place("a", "A", **weaker)), weaker)
 
+    def test_who_needs_confirming_abroad(self):
+        self.assertFalse(checks.is_weak(place("a", "A", country="JP", status=None, confidence=0.96)))
+        self.assertTrue(checks.is_weak(place("a", "A", country="JP", status=None, confidence=0.9)))
+        self.assertTrue(checks.is_weak(place("a", "A", country="JP", source="Foursquare", confidence=0.99)))
+
+    def test_crowded_squares_keep_the_surest(self):
+        rows = [{**place(str(i), f"P{i}", confidence=i / 10), "weak": i < 5, "same_as": None} for i in range(10)]
+        rows.append({**place("d", "P9"), "weak": False, "same_as": "9"})
+        with mock.patch.object(ingest, "MOST", 3):
+            self.assertEqual({r["id"] for r in ingest.leave_out(rows, {"0"})}, {"0", "9", "8"})
+
     def test_chain_lists(self):
         shops = [place(str(i), "Papa Murphy's | Take 'N' Bake Pizza", lat=45 + i / 10) for i in range(6)]
         gone = place("gone", "Papa Murphy's Pizza", lat=46.5, source="Microsoft")
         found = [(s["lat"], s["lng"]) for s in shops]
-        with mock.patch.object(checks, "fetch_chain", lambda f: found):
+        with chain_list(found):
             r = {x["id"]: x["result"] for x in checks.check_chains([*shops, gone])}
         self.assertEqual(r, {**{str(i): "open" for i in range(6)}, "gone": "closed"})
-        with mock.patch.object(checks, "fetch_chain", lambda f: found[:3]):  # a list with holes says nothing
+        with chain_list(found[:3]):  # a list with holes says nothing
             self.assertEqual(checks.check_chains([*shops, gone]), [])
 
     def test_old_entries(self):
@@ -79,6 +97,18 @@ class Checks(unittest.TestCase):
         new = place("b", "B", source="Foursquare", updated="2026-11-13")
         r = checks.check_old([old, new, {**old, "id": "c"}], {"c"}, dt.date(2026, 12, 19))
         self.assertEqual([(x["id"], x["note"]) for x in r], [("a", "Nothing has confirmed it since April 2025.")])
+
+    def test_names_in_other_scripts(self):
+        for a, b, same in [("スターバックス コーヒー 渋谷店", "スターバックスコーヒー", True), ("松屋", "松屋 新宿店", True), ("Café Ñandú", "Cafe Nandu", True),
+                           ("ﾏｸﾄﾞﾅﾙﾄﾞ", "マクドナルド", True), ("吉野家", "松屋", False), ("寿司", "寿司", True), ("麥當勞", "星巴克", False)]:
+            self.assertEqual(checks.same_name(checks.norm(a), checks.norm(b)), same, (a, b))
+        self.assertTrue(checks.starts(checks.norm("マクドナルド新宿店"), checks.norm("マクドナルド")))
+        self.assertFalse(checks.starts(checks.norm("Subwayish"), "subway"))
+
+    def test_chain_files_by_country(self):
+        with mock.patch.dict(checks._run, {"files": {"subway", "subway_jp", "subway_us", "burger_king_be_lu", "subway_surfers_us"}}, clear=True):
+            self.assertEqual(set(checks.chain_files("subway", {"JP"})), {"subway", "subway_jp"})
+            self.assertEqual(checks.chain_files("burger_king", {"LU"}), ["burger_king_be_lu"])
 
 
 if __name__ == "__main__":

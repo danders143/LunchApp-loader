@@ -195,12 +195,32 @@ def address_points(con: duckdb.DuckDBPyConnection, release: str, cells: list[dic
     """).fetchall())
 
 
-def clean(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], rows: list[dict], listed: list) -> None:
-    """Corrects wrong spots and marks doubles."""
+def clean(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], rows: list[dict], listed: list) -> set[str]:
+    """Corrects wrong spots and marks doubles. Returns the places another source also has."""
     near = checks.Near(listed)
     confirmed = {r["id"] for r in rows if near.has(checks.norm(r["name"]), r["lat"], r["lng"])}
     points = optional("addresses", lambda: address_points(con, release, cells, rows)) or {}
     print(f"  {tidy.fix_spots(rows, points, confirmed)} moved to their address, {tidy.mark_doubles(rows)} doubles")
+    return confirmed
+
+
+# Central Tokyo has 114,000 food places in one square, and the free database holds about 350,000 in all.
+MOST = 10000
+
+
+def leave_out(rows: list[dict], confirmed: set[str]) -> list[dict]:
+    """Keeps the surest places of a very crowded square: confirmed ones first, then by source and confidence."""
+    squares: dict[tuple, list[dict]] = {}
+    for r in rows:
+        squares.setdefault((r["lat"] // SQUARE, (r["lng"] + 180) // SQUARE), []).append(r)
+    kept = []
+    for square in squares.values():
+        if len(square) > MOST:
+            square.sort(key=lambda r: (r["same_as"] is not None, r["id"] not in confirmed, r["weak"], -(r["confidence"] or 0)))
+            print(f"  crowded square: kept {MOST} of {len(square)}")
+        kept += square[:MOST]
+    ids = {r["id"] for r in kept}
+    return [r for r in kept if r["same_as"] is None or r["same_as"] in ids]
 
 
 def optional(what: str, fetch):
@@ -213,7 +233,7 @@ def optional(what: str, fetch):
 
 
 def run_checks(api: Api, cells: list[dict], rows: list[dict], licenses: list[dict] | None, osm: tuple | None,
-               county: list | None) -> None:
+               local: dict[str, tuple[list, list]]) -> None:
     """Looks every place up elsewhere. A source that is down keeps its findings from last time."""
     ids = [c["id"] for c in cells]
     confirmed: set[str] = set()
@@ -230,8 +250,8 @@ def run_checks(api: Api, cells: list[dict], rows: list[dict], licenses: list[dic
 
     if osm:
         save("osm", lambda: checks.check_osm(rows, *osm))
-    if county:
-        save("clark", lambda: checks.check_list(rows, county))
+    for name, found in local.items():
+        save(name, lambda: checks.check_list(rows, *found, checks.LISTS[name][3]))
     if licenses and any((r["region"] or "").endswith("OR") for r in rows):
         save("olcc", lambda: checks.check_olcc(rows, licenses))
     save("chain", lambda: checks.check_chains(rows))
@@ -274,17 +294,19 @@ def main() -> int:
             waiting = background.submit(checks.fetch_osm, *box(group))
             rows = extract(con, release, group)
             osm = optional("osm", waiting.result)
-            county = optional("clark", checks.fetch_clark) if checks.overlaps(box(group), checks.CLARK) else None
-            listed = (osm[0] if osm else []) + (county or [])
+            local = {name: found for name, (where, *_) in checks.LISTS.items() if checks.overlaps(box(group), where)
+                     and (found := optional(name, lambda: checks.fetch_list(name)))}
+            listed = (osm[0] if osm else []) + [x for found in local.values() for x in found[0]]
             if listed:
                 rows += tidy.misfiled(extract(con, release, group, OTHER_FILTER), listed)
-            clean(con, release, group, rows, listed)
+            confirmed = clean(con, release, group, rows, listed)
             for r in rows:
                 r["weak"] = checks.is_weak(r)
+            rows = leave_out(rows, confirmed)
             upserted = 0
             for i in range(0, len(rows), BATCH):
                 upserted += api.call({"action": "upsert", "release": release, "rows": rows[i : i + BATCH]})["upserted"]
-            run_checks(api, group, rows, licenses, osm, county)
+            run_checks(api, group, rows, licenses, osm, local)
             removed = api.call({"action": "finish", "cells": ids, "release": release})["removed"]
             print(f"block {n}: {len(group)} squares, {upserted} places, {removed} removed in {time.time() - started:.1f}s")
         except Exception as e:  # keep going with the others

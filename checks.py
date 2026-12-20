@@ -2,7 +2,7 @@
 
   osm   OpenStreetMap (ODbL): mapped as open, or re-tagged as disused/removed.
   olcc  Oregon liquor licenses (data.oregon.gov, public): active, or ran out.
-  clark Clark County WA's public list of food businesses (Clark County Public Health).
+  clark, nyc, chicago  Public lists of who serves food there (LISTS).
   chain The chains' own lists of restaurants, as collected by AllThePlaces (CC0).
   old   Not a source: a Foursquare entry nobody has touched for a year.
 
@@ -20,6 +20,7 @@ import json
 import math
 import re
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 
@@ -36,9 +37,15 @@ WEAK = {"Foursquare", "Microsoft", "BrightQuery"}
 def is_weak(r: dict) -> bool:
     """Whether a place needs somebody else to confirm it. In Clark County WA, 87% of Meta's surer entries
     marked open could be found elsewhere, but 17% of its other ones, and about 20% of Foursquare's and
-    BrightQuery's even when marked open (Dec 2026)."""
+    BrightQuery's even when marked open (Dec 2026).
+
+    Outside the US, Overture hardly ever says "open". There, Meta's entries from 0.95 up do as well as its
+    open ones do here (71% found in OpenStreetMap in Toronto and 61% in Auckland, 72% in Portland), and those below
+    don't (8-31%)."""
     if r["source"] == "AllThePlaces":  # a chain's own list
         return False
+    if (r.get("country") or "US") != "US":
+        return r["source"] in WEAK or (r["confidence"] or 0) < 0.95
     return r["source"] in WEAK or r["status"] != "open" or (r["confidence"] or 0) < 0.85
 
 
@@ -46,8 +53,14 @@ FILLER = {"the", "restaurant", "cafe", "and", "bar", "grill", "llc", "inc"}
 
 
 def norm(s: str | None) -> str:
-    s = re.sub(r"[^a-z0-9 ]", "", (s or "").lower().replace("&", " and "))
+    """Lower case, no accents or punctuation. Letters of every script stay."""
+    s = unicodedata.normalize("NFKC", re.sub("[\u0300-\u036f]", "", unicodedata.normalize("NFKD", s or "")))
+    s = re.sub(r"[^\w ]|_", "", s.lower().replace("&", " and "))
     return " ".join(w for w in s.split() if w not in FILLER)
+
+
+# Chinese, Japanese, Korean and Thai: a few letters already make a whole name, often with the branch after it.
+DENSE = re.compile("[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
 
 def same_name(a: str, b: str) -> bool:
@@ -58,13 +71,22 @@ def same_name(a: str, b: str) -> bool:
         return True
     if min(len(a), len(b)) > 4 and (a in b or b in a):
         return True
+    if DENSE.search(a) and DENSE.search(b):
+        a, b = sorted((a.replace(" ", ""), b.replace(" ", "")), key=len)
+        if b.startswith(a) and len(a) > 1 or len(a) > 2 and a in b:
+            return True
     return difflib.SequenceMatcher(None, a, b).ratio() > 0.82
 
 
 # ---- OpenStreetMap ---------------------------------------------------------------------------
 
 def fetch_osm(south: float, west: float, north: float, east: float) -> tuple[list, list]:
-    """(open, closed) food places as (normalized name, lat, lng), in a box and 300 m around it."""
+    """(open, closed) food places as (normalized name, lat, lng), in a box and 300 m around it. In quarters
+    when the box is big: one answer for a whole city region takes too long."""
+    if north - south > 0.5 or east - west > 0.5:
+        la, lo = (south + north) / 2, (west + east) / 2
+        parts = [fetch_osm(*b) for b in ((south, west, la, lo), (south, lo, la, east), (la, west, north, lo), (la, lo, north, east))]
+        return [x for p in parts for x in p[0]], [x for p in parts for x in p[1]]
     here = f"({south - 0.003},{west - 0.003},{north + 0.003},{east + 0.003})"
     q = f"""[out:json][timeout:60];
       (nwr{here}[amenity~"^({EATS})$"][name];
@@ -120,96 +142,171 @@ class Near:
 
 
 def check_osm(rows: list[dict], is_open: list, gone: list) -> list[dict]:
+    return check_list(rows, is_open, gone, "OpenStreetMap lists it as closed.")
+
+
+# ---- Cities and counties that publish who serves food ------------------------------------------
+
+def overlaps(a: tuple, b: tuple) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _points(found, name: str, lat: str = "latitude", lng: str = "longitude") -> list:
+    return [(norm(x.get(name)), float(x[lat]), float(x[lng])) for x in found if x.get(name) and float(x.get(lat) or 0)]
+
+
+def fetch_clark() -> tuple[list, list]:
+    """Everyone with a permit to serve food."""
+    url = ("https://gis.clark.wa.gov/arcgisfed2/rest/services/MapCatalog/PublicHealth/MapServer/0/query?"
+           + urllib.parse.urlencode({"where": "1=1", "outFields": "FACILITY_NAME", "outSR": "4326", "f": "json"}))
+    return [(norm(f["attributes"]["FACILITY_NAME"]), f["geometry"]["y"], f["geometry"]["x"])
+            for f in _atp(url, 60)["features"] if f.get("geometry")], []
+
+
+def fetch_nyc() -> tuple[list, list]:
+    """Restaurants in the health department's inspection results. It drops the ones that closed."""
+    q = {"$select": "camis,dba,latitude,longitude", "$group": "camis,dba,latitude,longitude", "$limit": 60000}
+    return _points(_atp("https://data.cityofnewyork.us/resource/43nn-pn8j.json?" + urllib.parse.urlencode(q), 90), "dba"), []
+
+
+def fetch_chicago(today: dt.date | None = None) -> tuple[list, list]:
+    """Each business's last food inspection: open, or "Out of Business"."""
+    since = ((today or dt.date.today()) - dt.timedelta(days=3 * 365)).isoformat()
+    q = {"$select": "license_,dba_name,latitude,longitude,results,inspection_date", "$order": "inspection_date", "$limit": 100000,
+         "$where": f"inspection_date > '{since}' and latitude is not null"}
+    last = {(x.get("license_"), x["dba_name"]): x for x in
+            _atp("https://data.cityofchicago.org/resource/4ijn-s7e5.json?" + urllib.parse.urlencode(q), 120)}
+    gone = [x for x in last.values() if x.get("results") == "Out of Business"]
+    sure = [x for x in last.values() if x.get("results") in ("Pass", "Pass w/ Conditions", "Fail")]
+    return _points(sure, "dba_name"), _points(gone, "dba_name")
+
+
+# name -> (south, west, north, east), how to get (open, closed), fewest entries a whole list has, who says so
+LISTS = {
+    "clark": ((45.50, -122.80, 46.07, -122.24), fetch_clark, 1000, None),
+    "nyc": ((40.49, -74.27, 40.92, -73.68), fetch_nyc, 15000, None),
+    "chicago": ((41.64, -87.95, 42.03, -87.52), fetch_chicago, 8000, "Chicago's food inspectors found it out of business."),
+}
+_lists: dict[str, tuple[list, list]] = {}
+
+
+def fetch_list(name: str) -> tuple[list, list]:
+    if name not in _lists:
+        _, fetch, least, _ = LISTS[name]
+        is_open, gone = fetch()
+        if len(is_open) < least:
+            raise RuntimeError("the list looks incomplete")
+        _lists[name] = is_open, gone
+    return _lists[name]
+
+
+def check_list(rows: list[dict], is_open: list, gone: list = (), note: str | None = None) -> list[dict]:
     o, g, out = Near(is_open), Near(gone), []
     for r in rows:
         n = norm(r["name"])
         if o.has(n, r["lat"], r["lng"]):
             out.append({"id": r["id"], "result": "open", "note": None})
         elif g.has(n, r["lat"], r["lng"]):
-            out.append({"id": r["id"], "result": "closed", "note": "OpenStreetMap lists it as closed."})
+            out.append({"id": r["id"], "result": "closed", "note": note})
     return out
-
-
-# ---- Clark County, Washington ----------------------------------------------------------------
-
-CLARK = (45.50, -122.80, 46.07, -122.24)  # south, west, north, east
-
-
-def overlaps(a: tuple, b: tuple) -> bool:
-    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
-
-
-def fetch_clark() -> list:
-    """(normalized name, lat, lng) of everyone with a permit to serve food."""
-    url = ("https://gis.clark.wa.gov/arcgisfed2/rest/services/MapCatalog/PublicHealth/MapServer/0/query?"
-           + urllib.parse.urlencode({"where": "1=1", "outFields": "FACILITY_NAME", "outSR": "4326", "f": "json"}))
-    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r:
-        found = json.load(r)["features"]
-    out = [(norm(f["attributes"]["FACILITY_NAME"]), f["geometry"]["y"], f["geometry"]["x"]) for f in found if f.get("geometry")]
-    if len(out) < 1000:  # about 1,900 in Dec 2026
-        raise RuntimeError("the county's list looks incomplete")
-    return out
-
-
-def check_list(rows: list[dict], listed: list) -> list[dict]:
-    near = Near(listed)
-    return [{"id": r["id"], "result": "open", "note": None} for r in rows if near.has(norm(r["name"]), r["lat"], r["lng"])]
 
 
 # ---- Chains' own lists -----------------------------------------------------------------------
 
 ATP = "https://data.alltheplaces.xyz/runs/latest.json"
-CHAINS = {  # how the name starts, after norm() -> AllThePlaces' file
-    "starbucks": "starbucks_us", "subway": "subway", "mcdonalds": "mcdonalds", "dominos": "dominos_pizza_us",
-    "burger king": "burger_king", "taco bell": "taco_bell_us", "wendys": "wendys", "papa murphys": "papa_murphys",
-    "pizza hut": "pizza_hut_us", "kfc": "kfc_us", "chipotle": "chipotle", "panda express": "panda_express",
-    "papa johns": "papa_johns", "little caesars": "little_caesars_us", "jimmy johns": "jimmy_johns_us", "arbys": "arbys_us",
-    "popeyes": "popeyes", "five guys": "five_guys_us", "panera": "panera_bread_us", "dairy queen": "dairy_queen",
-    "mod pizza": "mod_pizza", "qdoba": "qdoba", "baskin robbins": "baskin_robbins_us", "chickfila": "chick_fil_a",
-    "wingstop": "wingstop", "crumbl": "crumbl_cookies_us", "red robin": "red_robin", "applebees": "applebees",
-    "ihop": "ihop", "dennys": "dennys_us", "olive garden": "olive_garden", "jamba": "jamba_juice", "dutch bros": "dutch_bros",
-    "sonic drivein": "sonic_drivein_us", "einstein bros": "einstein_bros_us",
+# How the name starts, after norm() -> AllThePlaces' file, without the country ("starbucks" is starbucks_us, starbucks_jp...).
+CHAINS = {
+    "starbucks": "starbucks", "subway": "subway", "mcdonalds": "mcdonalds", "dominos": "dominos_pizza",
+    "burger king": "burger_king", "taco bell": "taco_bell", "wendys": "wendys", "papa murphys": "papa_murphys",
+    "pizza hut": "pizza_hut", "kfc": "kfc", "chipotle": "chipotle", "panda express": "panda_express",
+    "papa johns": "papa_johns", "little caesars": "little_caesars", "jimmy johns": "jimmy_johns", "arbys": "arbys",
+    "popeyes": "popeyes", "five guys": "five_guys", "panera": "panera_bread", "dairy queen": "dairy_queen",
+    "mod pizza": "mod_pizza", "qdoba": "qdoba", "baskin robbins": "baskin_robbins", "chickfila": "chick_fil_a",
+    "wingstop": "wingstop", "crumbl": "crumbl_cookies", "red robin": "red_robin", "applebees": "applebees",
+    "ihop": "ihop", "dennys": "dennys", "olive garden": "olive_garden", "jamba": "jamba_juice", "dutch bros": "dutch_bros",
+    "sonic drivein": "sonic_drivein", "einstein bros": "einstein_bros",
+    # Canada
+    "barburrito": "barburrito", "fat bastard burrito": "fat_bastard_burrito", "mary browns": "mary_browns", "mr sub": "mr_sub",
+    "mucho burrito": "mucho_burrito", "pita pit": "pita_pit", "quesada": "quesada", "second cup": "second_cup",
+    "thai express": "thai_express", "country style": "country_style", "booster juice": "booster_juice",
+    # Japan
+    "マクドナルド": "mcdonalds", "スターバックス": "starbucks", "ケンタッキー": "kfc", "モスバーガー": "mos_burger",
+    "mos burger": "mos_burger", "デニーズ": "dennys", "ドミノピザ": "dominos_pizza", "サブウェイ": "subway",
+    "松屋": "matsuya", "ドトール": "doutor", "doutor": "doutor", "coco壱番屋": "coco_ichibanya",
+    "カレーハウス coco壱番屋": "coco_ichibanya", "丸亀製麺": "marugame", "スシロー": "sushiro", "くら寿司": "kura_sushi",
+    "無添くら寿司": "kura_sushi", "かっぱ寿司": "kappa_sushi", "リンガーハット": "ringer_hut", "ロイヤルホスト": "royal_host",
+    "ミスタードーナツ": "mister_donut", "mister donut": "mister_donut", "ほっともっと": "hotto_motto", "プロント": "pronto",
+    "フレッシュネスバーガー": "freshness_burger", "サーティワン": "baskin_robbins",
+    # Elsewhere in Asia and Oceania
+    "麥當勞": "mcdonalds", "星巴克": "starbucks", "肯德基": "kfc", "必勝客": "pizza_hut", "漢堡王": "burger_king",
+    "達美樂": "dominos_pizza", "路易莎": "louisa_coffee", "louisa": "louisa_coffee", "摩斯漢堡": "mos_burger",
+    "大快活": "fairwood", "nandos": "nandos", "swensens": "swensens", "grilld": "grilld", "donut king": "donut_king",
+    "gloria jeans": "gloria_jeans", "el jannah": "el_jannah", "bakers delight": "bakers_delight", "chatime": "chatime",
 }
+CHAINS = {norm(k): v for k, v in CHAINS.items()}
+_run: dict = {}
 _chain_files: dict[str, list] = {}
+
+
+def _atp(url: str, timeout: int) -> dict:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
+        return json.load(r)
+
+
+def chain_files(chain: str, countries: set[str]) -> list[str]:
+    """Which of the newest run's files cover the chain in these countries."""
+    if not _run:
+        run = _atp(ATP, 30)
+        _run["at"] = run["output_url"].rsplit("/", 1)[0] + "/output/"
+        _run["files"] = {x["spider"] for x in _atp(run["stats_url"], 90)["results"] if x["features"]}
+    out = []
+    for f in _run["files"]:
+        if f == chain:
+            out.append(f)
+        elif f.startswith(chain + "_") and (cc := f[len(chain) + 1 :].split("_")) and all(len(c) == 2 for c in cc):
+            if countries & {c.upper() for c in cc}:
+                out.append(f)
+    return out
 
 
 def fetch_chain(file: str) -> list[tuple[float, float]]:
     """Where the chain says it has restaurants. Empty if there is no usable file."""
     if file not in _chain_files:
         try:
-            if "" not in _chain_files:
-                with urllib.request.urlopen(urllib.request.Request(ATP, headers=UA), timeout=30) as r:
-                    _chain_files[""] = [json.load(r)["output_url"].rsplit("/", 1)[0] + "/output/"]
-            with urllib.request.urlopen(urllib.request.Request(f"{_chain_files[''][0]}{file}.geojson", headers=UA), timeout=60) as r:
-                found = json.load(r)["features"]
-            _chain_files[file] = [tuple(f["geometry"]["coordinates"][1::-1]) for f in found
+            _chain_files[file] = [tuple(f["geometry"]["coordinates"][1::-1]) for f in _atp(f"{_run['at']}{file}.geojson", 60)["features"]
                                   if (f.get("geometry") or {}).get("type") == "Point" and "end_date" not in f["properties"]]
         except Exception:
             _chain_files[file] = []
     return _chain_files[file]
 
 
+def starts(name: str, chain: str) -> bool:
+    return name == chain or name.startswith(chain if DENSE.search(chain) else chain + " ")
+
+
 def check_chains(rows: list[dict]) -> list[dict]:
     mine = collections.defaultdict(list)
     for r in rows:
-        n = norm(r["name"]) + " "
-        for start, file in CHAINS.items():
-            if n.startswith(start + " "):
-                mine[file].append(r)
-    mine = {f: v for f, v in mine.items() if sum(not is_weak(r) for r in v) >= 5}
-    if mine:
-        fetch_chain(next(iter(mine)))  # finds the newest run first
+        n = norm(r["name"])
+        for start, chain in CHAINS.items():
+            if starts(n, start):
+                mine[chain].append(r)
+                break
+    mine = {c: v for c, v in mine.items() if sum(not is_weak(r) for r in v) >= 5}
+    files = {c: chain_files(c, {r.get("country") or "US" for r in v}) for c, v in mine.items()}
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
-        files = dict(zip(mine, pool.map(fetch_chain, mine)))
+        list(pool.map(fetch_chain, {f for v in files.values() for f in v}))
     out = []
-    for file, places in mine.items():
+    for chain, places in mine.items():
         grid = collections.defaultdict(list)
-        for la, lo in files[file]:
-            grid[(int(la * 200), int(lo * 150))].append((la, lo))
+        for f in files[chain]:
+            for la, lo in _chain_files[f]:
+                grid[(int(la * 200), int(lo * 150))].append((la, lo))
+        dense = DENSE.search("".join(r["name"] for r in places)) is not None
 
         def listed(r: dict) -> bool:
             a, b = int(r["lat"] * 200), int(r["lng"] * 150)
-            return any(math.hypot((la - r["lat"]) * 111_320, (lo - r["lng"]) * 111_320 * math.cos(math.radians(la))) < 400
+            return any(math.hypot((la - r["lat"]) * 111_320, (lo - r["lng"]) * 111_320 * math.cos(math.radians(la))) < (150 if dense else 400)
                        for i in (-1, 0, 1) for j in (-1, 0, 1) for la, lo in grid.get((a + i, b + j), ()))
 
         seen = {r["id"] for r in places if listed(r)}
