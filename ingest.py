@@ -150,7 +150,6 @@ def extract(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], whi
         names.primary AS name,
         taxonomy.primary AS category,
         basic_category,
-        taxonomy.hierarchy AS hierarchy,
         confidence,
         addresses[1].freeform AS address,
         addresses[1].locality AS locality,
@@ -204,7 +203,7 @@ def clean(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], rows:
     return confirmed
 
 
-# Central Tokyo has 114,000 food places in one square, and the free database holds about 350,000 in all.
+# Central Tokyo has 114,000 food places in one square, and the free database holds about 700,000 in all.
 MOST = 10000
 
 

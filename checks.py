@@ -6,7 +6,7 @@
   chain The chains' own lists of restaurants, as collected by AllThePlaces (CC0).
   old   Not a source: a Foursquare entry nobody has touched for a year.
 
-Results only fade a place in the app, nothing is removed. Google and Apple are not used: their
+A place that surely closed leaves the app, a doubtful one only shows faded. Google and Apple are not used: their
 terms don't allow keeping their data. The app's server does the
 same matching for one place at a time (`report` function). Keep the two in step.
 """

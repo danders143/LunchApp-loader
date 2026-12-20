@@ -47,7 +47,7 @@ def misfiled(places: list[dict], listed: list) -> list[dict]:
     for p in places:
         if FOOD_NAME.search(p["name"]) and not NOT_FOOD_NAME.search(p["name"]) and near.has(norm(p["name"]), p["lat"], p["lng"]):
             kind = next((k for k, words in KINDS if re.search(rf"\b({words})\b", p["name"], re.I)), "restaurant")
-            out.append({**p, "category": kind, "basic_category": None, "hierarchy": ["food_and_drink", "restaurant"]})
+            out.append({**p, "category": kind, "basic_category": None})
     return out
 
 
