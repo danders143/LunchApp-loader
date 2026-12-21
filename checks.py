@@ -4,6 +4,7 @@
   olcc  Oregon liquor licenses (data.oregon.gov, public): active, or ran out.
   clark, nyc, chicago  Public lists of who serves food there (LISTS).
   chain The chains' own lists of restaurants, as collected by AllThePlaces (CC0).
+  fsq   Foursquare's Open Source Places (Apache 2.0): the date a place was marked closed, and what people flagged.
   old   Not a source: a Foursquare entry nobody has touched for a year.
 
 A place that surely closed leaves the app, a doubtful one only shows faded. Google and Apple are not used: their
@@ -391,4 +392,77 @@ def check_olcc(rows: list[dict], licenses: list[dict], today: dt.date | None = N
         ]
         if j := judge_license(r["name"], here, today):
             out.append({"id": r["id"], "result": j[0], "note": j[1]})
+    return out
+
+
+# ---- Foursquare Open Source Places ------------------------------------------------------------
+
+FSQ_CATALOG = "https://catalog.h3-hub.foursquare.com/iceberg"
+# Flags people raise in Foursquare's Placemaker tools that it hasn't settled yet.
+FSQ_DOUBT = ("closed", "doesnt_exist", "delete")
+
+
+def fetch_fsq(con, token: str, south: float, west: float, north: float, east: float) -> list[dict]:
+    """Every Foursquare place in the box (all kinds: names are matched against ours). Needs FSQ_TOKEN."""
+    con.execute("INSTALL iceberg; LOAD iceberg;")
+    quoted = token.strip().replace("'", "''")
+    con.execute(f"CREATE OR REPLACE SECRET fsq_secret (TYPE ICEBERG, TOKEN '{quoted}')")
+    con.execute(f"ATTACH IF NOT EXISTS 'places' AS fsq (TYPE iceberg, SECRET fsq_secret, ENDPOINT '{FSQ_CATALOG}')")
+    cur = con.execute(
+        """SELECT fsq_place_id, name, latitude, longitude, date_closed, date_refreshed, CAST(unresolved_flags AS VARCHAR)
+           FROM fsq.datasets.places_os
+           WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?""",
+        [south, north, west, east],
+    )
+    return [{"id": i, "name": n, "lat": la, "lng": lo, "closed": (c or "")[:10] or None, "refreshed": (r or "")[:10] or None,
+             "flags": f or ""} for i, n, la, lo, c, r, f in cur.fetchall() if la is not None and lo is not None]
+
+
+def _fsq_doubted(f: dict) -> bool:
+    return any(x in f["flags"] for x in FSQ_DOUBT)
+
+
+def check_fsq(rows: list[dict], fsq: list[dict], today: dt.date | None = None) -> list[dict]:
+    """closed: Foursquare marked it closed (and has no open entry of the same name there).
+    lapsed: someone flagged it closed or not there, or a place that came from Foursquare is gone from its list.
+    open:   a place from another source that Foursquare also has, refreshed within a year and not flagged."""
+    today = today or dt.date.today()
+    year_ago = (today - dt.timedelta(days=365)).isoformat()
+    by_id = {f["id"]: f for f in fsq}
+    grid: dict[tuple[int, int], list[dict]] = collections.defaultdict(list)
+    for f in fsq:
+        f["n"] = norm(f["name"])
+        grid[(int(f["lat"] * 400), int(f["lng"] * 300))].append(f)
+
+    def nearby(r: dict) -> list[dict]:
+        n, dense = norm(r["name"]), DENSE.search(r["name"] or "") is not None
+        a, b = int(r["lat"] * 400), int(r["lng"] * 300)
+        return [f for i in (-1, 0, 1) for j in (-1, 0, 1) for f in grid.get((a + i, b + j), ())
+                if same_name(f["n"], n)
+                and math.hypot((f["lat"] - r["lat"]) * 111_320, (f["lng"] - r["lng"]) * 111_320 * math.cos(math.radians(f["lat"])))
+                < (120 if dense else 250)]
+
+    # Overture keeps Foursquare's own id for the places it took from it. "Gone from its list" only means
+    # something when those ids are found for most of them (so a change of id format can't fault them all).
+    mine = [r for r in rows if r["source"] == "Foursquare" and r.get("record")]
+    ids_work = bool(mine) and sum(r["record"] in by_id for r in mine) >= 0.8 * len(mine)
+
+    out = []
+    for r in rows:
+        own = by_id.get(r.get("record")) if r["source"] == "Foursquare" else None
+        found = ([own] if own else []) + [f for f in nearby(r) if f is not own]
+        if not found:
+            if r["source"] == "Foursquare" and ids_work:
+                out.append({"id": r["id"], "result": "lapsed", "note": "Foursquare no longer lists it."})
+            continue
+        live = [f for f in found if not f["closed"] and not _fsq_doubted(f)]
+        if not live:
+            dates = sorted(f["closed"] for f in found if f["closed"])
+            if dates:
+                when = dt.date.fromisoformat(dates[-1])
+                out.append({"id": r["id"], "result": "closed", "note": f"Foursquare marked it closed in {when:%B %Y}."})
+            else:
+                out.append({"id": r["id"], "result": "lapsed", "note": "Someone told Foursquare it has closed or isn't there."})
+        elif r["source"] != "Foursquare" and any((f["refreshed"] or "") >= year_ago for f in live):
+            out.append({"id": r["id"], "result": "open", "note": None})
     return out

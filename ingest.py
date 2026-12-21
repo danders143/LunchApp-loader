@@ -162,6 +162,7 @@ def extract(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], whi
         ST_Y(geometry) AS lat,
         ST_X(geometry) AS lng,
         sources[1].dataset AS source,
+        sources[1].record_id AS record,
         left(sources[1].update_time, 10) AS updated,
         operating_status AS status
       FROM src
@@ -232,7 +233,7 @@ def optional(what: str, fetch):
 
 
 def run_checks(api: Api, cells: list[dict], rows: list[dict], licenses: list[dict] | None, osm: tuple | None,
-               local: dict[str, tuple[list, list]]) -> None:
+               local: dict[str, tuple[list, list]], fsq: list[dict] | None = None) -> None:
     """Looks every place up elsewhere. A source that is down keeps its findings from last time."""
     ids = [c["id"] for c in cells]
     confirmed: set[str] = set()
@@ -254,6 +255,8 @@ def run_checks(api: Api, cells: list[dict], rows: list[dict], licenses: list[dic
     if licenses and any((r["region"] or "").endswith("OR") for r in rows):
         save("olcc", lambda: checks.check_olcc(rows, licenses))
     save("chain", lambda: checks.check_chains(rows))
+    if fsq:
+        save("fsq", lambda: checks.check_fsq(rows, fsq))
     if osm:
         save("old", lambda: checks.check_old(rows, confirmed))
 
@@ -283,6 +286,16 @@ def main() -> int:
         except Exception as e:
             print(f"Oregon licenses unavailable: {e}", file=sys.stderr)
 
+    # Foursquare's open places, once for the whole run (Apache 2.0; FSQ_TOKEN is the owner's free Places Portal token).
+    fsq_all = None
+    if cells and os.environ.get("FSQ_TOKEN"):
+        started = time.time()
+        try:
+            fsq_all = checks.fetch_fsq(con, os.environ["FSQ_TOKEN"], *box(cells))
+        except Exception as e:  # the message, never the token
+            print(f"  fsq unavailable: {type(e).__name__}: {str(e).replace(os.environ['FSQ_TOKEN'], '***')[:300]}", file=sys.stderr)
+        print(f"Foursquare: {len(fsq_all or [])} places in {time.time() - started:.0f}s")
+
     background = concurrent.futures.ThreadPoolExecutor(1)
     failures = 0
     for n, group in enumerate(groups, 1):
@@ -305,7 +318,9 @@ def main() -> int:
             upserted = 0
             for i in range(0, len(rows), BATCH):
                 upserted += api.call({"action": "upsert", "release": release, "rows": rows[i : i + BATCH]})["upserted"]
-            run_checks(api, group, rows, licenses, osm, local)
+            south, west, north, east = box(group)
+            fsq = [f for f in fsq_all if south - 0.01 <= f["lat"] <= north + 0.01 and west - 0.01 <= f["lng"] <= east + 0.01] if fsq_all else None
+            run_checks(api, group, rows, licenses, osm, local, fsq)
             removed = api.call({"action": "finish", "cells": ids, "release": release})["removed"]
             print(f"block {n}: {len(group)} squares, {upserted} places, {removed} removed in {time.time() - started:.1f}s")
         except Exception as e:  # keep going with the others

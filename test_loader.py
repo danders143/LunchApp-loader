@@ -19,6 +19,49 @@ def chain_list(found):
     return mock.patch.multiple(checks, chain_files=lambda c, cc: ["x"], fetch_chain=lambda f: found)
 
 
+def fsq(id, name, lat=45.8155, lng=-122.6835, closed=None, refreshed="2026-10-01", flags=""):
+    return {"id": id, "name": name, "lat": lat, "lng": lng, "closed": closed, "refreshed": refreshed, "flags": flags}
+
+
+class Foursquare(unittest.TestCase):
+    today = dt.date(2026, 12, 21)
+
+    def test_closed_flagged_open_and_gone(self):
+        rows = [place("a", "Papa Pete's Pizza", source="Foursquare", record="f1"),
+                place("b", "Tai Chin", source="Foursquare", record="f2"),
+                place("c", "Low Bar", source="Microsoft"),
+                place("d", "Gone Grill", source="Foursquare", record="f9"),
+                place("e", "Nowhere Cafe", source="meta"),
+                place("g", "Fresh Thai", source="Foursquare", record="f4"),
+                place("h", "Burgerville", source="Foursquare", record="f5")]
+        found = {f["id"]: f for f in checks.check_fsq(rows, [
+            fsq("f1", "Papa Pete's Pizza", closed="2025-03-02"),
+            fsq("f2", "Tai Chin", flags='["closed"]'),
+            fsq("f3", "Low Bar", lat=45.8165),
+            fsq("f4", "Fresh Thai"), fsq("f5", "Burgerville")], self.today)}
+        self.assertEqual(found["a"]["result"], "closed")
+        self.assertIn("March 2025", found["a"]["note"])
+        self.assertEqual(found["b"]["result"], "lapsed")
+        self.assertEqual(found["c"]["result"], "open")  # 111 m away, same name
+        self.assertEqual(found["d"]["result"], "lapsed")  # its own Foursquare entry is gone
+        self.assertNotIn("e", found)  # Foursquare doesn't know it: says nothing
+        self.assertNotIn("g", found)  # Foursquare listing itself confirms nothing
+
+    def test_reopened_under_a_new_entry_is_not_closed(self):
+        rows = [place("a", "Papa Pete's Pizza", source="meta")]
+        found = checks.check_fsq(rows, [fsq("f1", "Papa Pete's Pizza", closed="2024-01-01"), fsq("f2", "Papa Pete's Pizza")], self.today)
+        self.assertEqual(found, [{"id": "a", "result": "open", "note": None}])
+
+    def test_stale_entry_confirms_nothing_and_far_ones_dont_count(self):
+        rows = [place("a", "Low Bar", source="meta"), place("b", "Tai Chin", source="meta")]
+        found = checks.check_fsq(rows, [fsq("f1", "Low Bar", refreshed="2024-05-01"), fsq("f2", "Tai Chin", lat=45.83, closed="2025-01-01")], self.today)
+        self.assertEqual(found, [])
+
+    def test_gone_needs_ids_that_work(self):
+        rows = [place(str(i), f"Place {i}", source="Foursquare", record=f"x{i}") for i in range(5)]
+        self.assertEqual(checks.check_fsq(rows, [fsq("other", "Something Else")], self.today), [])
+
+
 class Tidy(unittest.TestCase):
     def test_bars_that_serve_food(self):
         self.assertTrue(tidy.serves_food("Fuel Bistro & Wine", "wine_bar"))

@@ -27,6 +27,7 @@ jobs:
     env:
       MODE: ${{ inputs.mode || 'all' }}
       INGEST_FUNCTION_URL: https://rxleleuzebjcjnmbtwxt.supabase.co/functions/v1/ingest
+      FSQ_TOKEN: ${{ secrets.FSQ_TOKEN }} # Foursquare Places Portal (free); only used to read its open data
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

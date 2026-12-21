@@ -11,6 +11,6 @@ Tests: `python -m unittest`
 No keys are stored here: the server only accepts writes signed by GitHub for this repository's main branch.
 
 Data: © Overture Maps Foundation and its sources, © OpenStreetMap contributors (ODbL), data.oregon.gov, Clark County Public Health,
-NYC Department of Health and Mental Hygiene, City of Chicago, AllThePlaces (CC0).
+NYC Department of Health and Mental Hygiene, City of Chicago, AllThePlaces (CC0), Foursquare Open Source Places (Apache 2.0).
 
 The Releases page also holds the download of LunchApp for Mac, which lunchapp.net links to.
