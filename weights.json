@@ -1,0 +1,33 @@
+{
+ "fitted": "2026-12-22",
+ "release": "2026-12-16.0",
+ "cities": 19,
+ "weights": {
+  "from_foursquare": 1.635,
+  "from_microsoft": 0.383,
+  "from_brightquery": 0.77,
+  "from_chain_list": 1.1,
+  "from_owner_tools": 0.943,
+  "also_foursquare": 1.206,
+  "also_microsoft": 0.37,
+  "also_brightquery": 0.234,
+  "also_chain_list": 0.839,
+  "also_meta": 0.818,
+  "new": 0.224,
+  "meta_confidence": 0.484,
+  "meta_not_open": -0.474,
+  "foursquare_age": -1.079,
+  "microsoft_old": -0.262,
+  "osm": 0.822,
+  "not_in_osm": 0.519,
+  "osm_checked": 0.306,
+  "osm_edited": 0.775,
+  "osm_old": -0.233,
+  "alone": -0.292,
+  "replaced": -0.512,
+  "fsq_closed": -2.328,
+  "fsq_doubted": -1.01,
+  "fsq_other_live": 1.028,
+  "start": -2.087
+ }
+}

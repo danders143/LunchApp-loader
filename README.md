@@ -1,16 +1,33 @@
 # LunchApp loader
 
 Loads places that serve food from [Overture Maps](https://overturemaps.org) into LunchApp's database, one fixed map
-square at a time, on the 25th of every month. It then looks them up in OpenStreetMap and Oregon's public liquor
-licenses, the food-business lists of Clark County WA, New York and Chicago, and the chains' own lists (most countries) to
-spot places that have closed. Doubles are merged and places far from their own address are moved to it. In a very
-crowded square only the 10,000 surest places are kept.
+square at a time, on the 25th of every month, and works out how likely each one is still open.
+
+1. **The list** is Overture's. Doubles are merged, and places far from their own address are moved to it (`tidy.py`).
+2. **The evidence** (`evidence.py`), free and worldwide: which companies stand behind a place and how lately, whether it was
+   in the release before, OpenStreetMap and when somebody last looked, Foursquare's closing
+   dates and flags, and another restaurant at the same address.
+3. **The score** (`score.py`, `weights.json`) adds it up to one number. A source that lacks a place counts by how
+   complete it is around there. Where a government publishes who serves food (`lists.py`), that list has its say too.
+4. **The verdict** is made on the server, after adding what people reported: shown, faded, hidden, or removed.
+
+`calibrate.py` fits the weights to official lists of 20 cities in 8 countries, always tests them on countries they weren't
+fitted on, and measures every month how good the list is (`.github/workflows/calibrate.yml`). New weights are never
+taken over by themselves.
 
 Tests: `python -m unittest`
 
 No keys are stored here: the server only accepts writes signed by GitHub for this repository's main branch.
 
-Data: © Overture Maps Foundation and its sources, © OpenStreetMap contributors (ODbL), data.oregon.gov, Clark County Public Health,
-NYC Department of Health and Mental Hygiene, City of Chicago, AllThePlaces (CC0), Foursquare Open Source Places (Apache 2.0).
+## Data
+
+© Overture Maps Foundation and its sources; Foursquare Open Source Places (Apache 2.0); © OpenStreetMap contributors
+(ODbL; only compared with, never copied in), through OpenStreetMap US's Layercake; AllThePlaces (CC0).
+
+Official lists, only compared with: Food Standards Agency (Open Government Licence v3.0); INSEE Sirene and Alim'confiance
+(Licence Ouverte 2.0); Ayuntamiento de Madrid (CC BY 4.0); Ville de Montréal (CC BY 4.0); contains information licensed under
+the Open Government Licence – Toronto and the Open Government Licence – Vancouver; City of Calgary; City of Edmonton; Food and
+Environmental Hygiene Department, Hong Kong (via CSDI); State of Victoria (CC BY 4.0); New York City; New York State; Los Angeles
+County; City of Chicago; DataSF; City of Austin; City of Boston; Colorado; Delaware; Clark County Public Health; data.oregon.gov.
 
 The Releases page also holds the download of LunchApp for Mac, which lunchapp.net links to.

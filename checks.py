@@ -1,15 +1,11 @@
-"""Looks restaurants up in other free, open sources to see whether they are still there.
+"""Same-name matching, and two sources that give a verdict of their own:
 
-  osm   OpenStreetMap (ODbL): mapped as open, or re-tagged as disused/removed.
   olcc  Oregon liquor licenses (data.oregon.gov, public): active, or ran out.
-  clark, nyc, chicago  Public lists of who serves food there (LISTS).
   chain The chains' own lists of restaurants, as collected by AllThePlaces (CC0).
-  fsq   Foursquare's Open Source Places (Apache 2.0): the date a place was marked closed, and what people flagged.
-  old   Not a source: a Foursquare entry nobody has touched for a year.
 
-A place that surely closed leaves the app, a doubtful one only shows faded. Google and Apple are not used: their
-terms don't allow keeping their data. The app's server does the
-same matching for one place at a time (`report` function). Keep the two in step.
+What everything else says is in evidence.py and lists.py, and what it is worth in score.py. Google and Apple are not
+used: their terms don't allow keeping their data. The app's server looks one place up when somebody reports it
+(`report` function): keep the name matching there in step with this one.
 """
 from __future__ import annotations
 
@@ -17,6 +13,7 @@ import collections
 import concurrent.futures
 import datetime as dt
 import difflib
+import functools
 import json
 import math
 import re
@@ -64,6 +61,15 @@ def norm(s: str | None) -> str:
 DENSE = re.compile("[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
 
+@functools.lru_cache(500_000)
+def letters(s: str) -> int:
+    """Which letters a name has, as bits."""
+    m = 0
+    for c in s:
+        m |= 1 << (ord(c) & 63)
+    return m
+
+
 def same_name(a: str, b: str) -> bool:
     """Both already through norm()."""
     if not a or not b:
@@ -76,36 +82,15 @@ def same_name(a: str, b: str) -> bool:
         a, b = sorted((a.replace(" ", ""), b.replace(" ", "")), key=len)
         if b.startswith(a) and len(a) > 1 or len(a) > 2 and a in b:
             return True
-    return difflib.SequenceMatcher(None, a, b).ratio() > 0.82
+    if 2 * min(len(a), len(b)) <= 0.82 * (len(a) + len(b)):
+        return False  # too different in length to get there
+    if bin(letters(a) ^ letters(b)).count("1") > 0.18 * (len(a) + len(b)):
+        return False  # each letter only one of them has is a miss, and there may be this many
+    m = difflib.SequenceMatcher(None, a, b)
+    return m.quick_ratio() > 0.82 and m.ratio() > 0.82  # quick_ratio is never below ratio
 
 
 # ---- OpenStreetMap ---------------------------------------------------------------------------
-
-def fetch_osm(south: float, west: float, north: float, east: float) -> tuple[list, list]:
-    """(open, closed) food places as (normalized name, lat, lng), in a box and 300 m around it. In quarters
-    when the box is big: one answer for a whole city region takes too long."""
-    if north - south > 0.5 or east - west > 0.5:
-        la, lo = (south + north) / 2, (west + east) / 2
-        parts = [fetch_osm(*b) for b in ((south, west, la, lo), (south, lo, la, east), (la, west, north, lo), (la, lo, north, east))]
-        return [x for p in parts for x in p[0]], [x for p in parts for x in p[1]]
-    here = f"({south - 0.003},{west - 0.003},{north + 0.003},{east + 0.003})"
-    q = f"""[out:json][timeout:60];
-      (nwr{here}[amenity~"^({EATS})$"][name];
-       nwr{here}[shop~"^({SHOPS})$"][name];
-       nwr{here}[~"^({GONE}):(amenity|shop)$"~"{EATS}|{SHOPS}"];);
-      out tags center;"""
-    last: Exception | None = None
-    for n, url in enumerate(OVERPASS * 2):
-        if n >= len(OVERPASS):
-            time.sleep(20)  # both were busy
-        try:
-            req = urllib.request.Request(url, data=urllib.parse.urlencode({"data": q}).encode(), headers=UA)
-            with urllib.request.urlopen(req, timeout=75) as r:
-                return split_osm(json.load(r)["elements"])
-        except Exception as e:  # busy server: try the other one
-            last = e
-    raise RuntimeError(f"OpenStreetMap unavailable: {last}")
-
 
 def split_osm(elements: list[dict]) -> tuple[list, list]:
     is_open, gone = [], []
@@ -140,76 +125,6 @@ class Near:
                     if m < 160 and same_name(n, name):
                         return True
         return False
-
-
-def check_osm(rows: list[dict], is_open: list, gone: list) -> list[dict]:
-    return check_list(rows, is_open, gone, "OpenStreetMap lists it as closed.")
-
-
-# ---- Cities and counties that publish who serves food ------------------------------------------
-
-def overlaps(a: tuple, b: tuple) -> bool:
-    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
-
-
-def _points(found, name: str, lat: str = "latitude", lng: str = "longitude") -> list:
-    return [(norm(x.get(name)), float(x[lat]), float(x[lng])) for x in found if x.get(name) and float(x.get(lat) or 0)]
-
-
-def fetch_clark() -> tuple[list, list]:
-    """Everyone with a permit to serve food."""
-    url = ("https://gis.clark.wa.gov/arcgisfed2/rest/services/MapCatalog/PublicHealth/MapServer/0/query?"
-           + urllib.parse.urlencode({"where": "1=1", "outFields": "FACILITY_NAME", "outSR": "4326", "f": "json"}))
-    return [(norm(f["attributes"]["FACILITY_NAME"]), f["geometry"]["y"], f["geometry"]["x"])
-            for f in _atp(url, 60)["features"] if f.get("geometry")], []
-
-
-def fetch_nyc() -> tuple[list, list]:
-    """Restaurants in the health department's inspection results. It drops the ones that closed."""
-    q = {"$select": "camis,dba,latitude,longitude", "$group": "camis,dba,latitude,longitude", "$limit": 60000}
-    return _points(_atp("https://data.cityofnewyork.us/resource/43nn-pn8j.json?" + urllib.parse.urlencode(q), 90), "dba"), []
-
-
-def fetch_chicago(today: dt.date | None = None) -> tuple[list, list]:
-    """Each business's last food inspection: open, or "Out of Business"."""
-    since = ((today or dt.date.today()) - dt.timedelta(days=3 * 365)).isoformat()
-    q = {"$select": "license_,dba_name,latitude,longitude,results,inspection_date", "$order": "inspection_date", "$limit": 100000,
-         "$where": f"inspection_date > '{since}' and latitude is not null"}
-    last = {(x.get("license_"), x["dba_name"]): x for x in
-            _atp("https://data.cityofchicago.org/resource/4ijn-s7e5.json?" + urllib.parse.urlencode(q), 120)}
-    gone = [x for x in last.values() if x.get("results") == "Out of Business"]
-    sure = [x for x in last.values() if x.get("results") in ("Pass", "Pass w/ Conditions", "Fail")]
-    return _points(sure, "dba_name"), _points(gone, "dba_name")
-
-
-# name -> (south, west, north, east), how to get (open, closed), fewest entries a whole list has, who says so
-LISTS = {
-    "clark": ((45.50, -122.80, 46.07, -122.24), fetch_clark, 1000, None),
-    "nyc": ((40.49, -74.27, 40.92, -73.68), fetch_nyc, 15000, None),
-    "chicago": ((41.64, -87.95, 42.03, -87.52), fetch_chicago, 8000, "Chicago's food inspectors found it out of business."),
-}
-_lists: dict[str, tuple[list, list]] = {}
-
-
-def fetch_list(name: str) -> tuple[list, list]:
-    if name not in _lists:
-        _, fetch, least, _ = LISTS[name]
-        is_open, gone = fetch()
-        if len(is_open) < least:
-            raise RuntimeError("the list looks incomplete")
-        _lists[name] = is_open, gone
-    return _lists[name]
-
-
-def check_list(rows: list[dict], is_open: list, gone: list = (), note: str | None = None) -> list[dict]:
-    o, g, out = Near(is_open), Near(gone), []
-    for r in rows:
-        n = norm(r["name"])
-        if o.has(n, r["lat"], r["lng"]):
-            out.append({"id": r["id"], "result": "open", "note": None})
-        elif g.has(n, r["lat"], r["lng"]):
-            out.append({"id": r["id"], "result": "closed", "note": note})
-    return out
 
 
 # ---- Chains' own lists -----------------------------------------------------------------------
@@ -320,20 +235,6 @@ def check_chains(rows: list[dict]) -> list[dict]:
     return out
 
 
-# ---- Old entries ------------------------------------------------------------------------------
-
-def check_old(rows: list[dict], confirmed: set[str], today: dt.date | None = None) -> list[dict]:
-    """Only 4% of Foursquare's entries from a year or more ago could be found anywhere else (Dec 2026)."""
-    limit = ((today or dt.date.today()) - dt.timedelta(days=350)).isoformat()
-    out = []
-    for r in rows:
-        when = (r.get("updated") or "")[:10]
-        if r["source"] == "Foursquare" and r["id"] not in confirmed and when and when < limit:
-            out.append({"id": r["id"], "result": "lapsed",
-                        "note": f"Nothing has confirmed it since {dt.date.fromisoformat(when):%B %Y}."})
-    return out
-
-
 # ---- Oregon liquor licenses ------------------------------------------------------------------
 
 def fetch_olcc() -> list[dict]:
@@ -392,77 +293,4 @@ def check_olcc(rows: list[dict], licenses: list[dict], today: dt.date | None = N
         ]
         if j := judge_license(r["name"], here, today):
             out.append({"id": r["id"], "result": j[0], "note": j[1]})
-    return out
-
-
-# ---- Foursquare Open Source Places ------------------------------------------------------------
-
-FSQ_CATALOG = "https://catalog.h3-hub.foursquare.com/iceberg"
-# Flags people raise in Foursquare's Placemaker tools that it hasn't settled yet.
-FSQ_DOUBT = ("closed", "doesnt_exist", "delete")
-
-
-def fetch_fsq(con, token: str, south: float, west: float, north: float, east: float) -> list[dict]:
-    """Every Foursquare place in the box (all kinds: names are matched against ours). Needs FSQ_TOKEN."""
-    con.execute("INSTALL iceberg; LOAD iceberg;")
-    quoted = token.strip().replace("'", "''")
-    con.execute(f"CREATE OR REPLACE SECRET fsq_secret (TYPE ICEBERG, TOKEN '{quoted}')")
-    con.execute(f"ATTACH IF NOT EXISTS 'places' AS fsq (TYPE iceberg, SECRET fsq_secret, ENDPOINT '{FSQ_CATALOG}')")
-    cur = con.execute(
-        """SELECT fsq_place_id, name, latitude, longitude, date_closed, date_refreshed, CAST(unresolved_flags AS VARCHAR)
-           FROM fsq.datasets.places_os
-           WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?""",
-        [south, north, west, east],
-    )
-    return [{"id": i, "name": n, "lat": la, "lng": lo, "closed": (c or "")[:10] or None, "refreshed": (r or "")[:10] or None,
-             "flags": f or ""} for i, n, la, lo, c, r, f in cur.fetchall() if la is not None and lo is not None]
-
-
-def _fsq_doubted(f: dict) -> bool:
-    return any(x in f["flags"] for x in FSQ_DOUBT)
-
-
-def check_fsq(rows: list[dict], fsq: list[dict], today: dt.date | None = None) -> list[dict]:
-    """closed: Foursquare marked it closed (and has no open entry of the same name there).
-    lapsed: someone flagged it closed or not there, or a place that came from Foursquare is gone from its list.
-    open:   a place from another source that Foursquare also has, refreshed within a year and not flagged."""
-    today = today or dt.date.today()
-    year_ago = (today - dt.timedelta(days=365)).isoformat()
-    by_id = {f["id"]: f for f in fsq}
-    grid: dict[tuple[int, int], list[dict]] = collections.defaultdict(list)
-    for f in fsq:
-        f["n"] = norm(f["name"])
-        grid[(int(f["lat"] * 400), int(f["lng"] * 300))].append(f)
-
-    def nearby(r: dict) -> list[dict]:
-        n, dense = norm(r["name"]), DENSE.search(r["name"] or "") is not None
-        a, b = int(r["lat"] * 400), int(r["lng"] * 300)
-        return [f for i in (-1, 0, 1) for j in (-1, 0, 1) for f in grid.get((a + i, b + j), ())
-                if same_name(f["n"], n)
-                and math.hypot((f["lat"] - r["lat"]) * 111_320, (f["lng"] - r["lng"]) * 111_320 * math.cos(math.radians(f["lat"])))
-                < (120 if dense else 250)]
-
-    # Overture keeps Foursquare's own id for the places it took from it. "Gone from its list" only means
-    # something when those ids are found for most of them (so a change of id format can't fault them all).
-    mine = [r for r in rows if r["source"] == "Foursquare" and r.get("record")]
-    ids_work = bool(mine) and sum(r["record"] in by_id for r in mine) >= 0.8 * len(mine)
-
-    out = []
-    for r in rows:
-        own = by_id.get(r.get("record")) if r["source"] == "Foursquare" else None
-        found = ([own] if own else []) + [f for f in nearby(r) if f is not own]
-        if not found:
-            if r["source"] == "Foursquare" and ids_work:
-                out.append({"id": r["id"], "result": "lapsed", "note": "Foursquare no longer lists it."})
-            continue
-        live = [f for f in found if not f["closed"] and not _fsq_doubted(f)]
-        if not live:
-            dates = sorted(f["closed"] for f in found if f["closed"])
-            if dates:
-                when = dt.date.fromisoformat(dates[-1])
-                out.append({"id": r["id"], "result": "closed", "note": f"Foursquare marked it closed in {when:%B %Y}."})
-            else:
-                out.append({"id": r["id"], "result": "lapsed", "note": "Someone told Foursquare it has closed or isn't there."})
-        elif r["source"] != "Foursquare" and any((f["refreshed"] or "") >= year_ago for f in live):
-            out.append({"id": r["id"], "result": "open", "note": None})
     return out

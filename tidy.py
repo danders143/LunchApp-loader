@@ -19,9 +19,9 @@ from checks import Near, is_weak, norm, same_name
 # Bars, breweries and lounges often are restaurants too ("Fuel Bistro & Wine" is a wine bar), so they
 # are all loaded and the app's food types tell them apart. These only count if the name says food:
 NEEDS_FOOD_NAME = {"winery", "wine_tasting_room", "distillery", "cidery", "hookah_bar", "cigar_bar", "airport_lounge"}
-FOOD_NAME = re.compile(
-    r"\b(restaurants?|restaurante|ristorante|bistro|grill|kitchen|eatery|diner|caf[eé]|pizza|pizzeria|taqueria|tacos?"
-    r"|cantina|trattoria|steakhouse|bbq|barbecue|sushi|teriyaki|ramen|noodles?|pho|deli|burgers?|bakery|pub|tavern)\b", re.I)
+FOOD_WORDS = (r"\b(restaurants?|restaurante|ristorante|bistro|grill|kitchen|eatery|diner|caf[eé]|pizza|pizzeria|taqueria|tacos?"
+              r"|cantina|trattoria|steakhouse|bbq|barbecue|sushi|teriyaki|ramen|noodles?|pho|deli|burgers?|bakery|pub|tavern)\b")
+FOOD_NAME = re.compile(FOOD_WORDS, re.I)
 NOT_FOOD_NAME = re.compile(
     r"\b(equipment|supply|supplies|cabinets?|remodel\w*|designs?|catering|cater\w*|insurance|foundation|wholesale"
     r"|distribut\w*|pet|dog|play|grooming|repair|installation|consult\w*|appliances?|showroom|tours?)\b", re.I)
@@ -39,6 +39,16 @@ KINDS = [("coffee_shop", r"coffee|espresso|roasters"), ("pizza_restaurant", r"pi
          ("sushi_restaurant", r"sushi"), ("mexican_restaurant", r"tacos?|taqueria|cantina|mexican"), ("deli", r"deli"),
          ("burger_restaurant", r"burgers?"), ("cafe", r"caf[eé]"), ("pub", r"pub|tavern|brew\w*|tap ?house"),
          ("noodle_shop", r"ramen|noodles?|pho"), ("barbecue_restaurant", r"bbq|barbecue")]
+
+
+def kind(name: str, labels: str, known: set) -> str:
+    """Overture's word for a Foursquare category ("Dining and Drinking > Restaurant > Mexican Restaurant")."""
+    for last in re.findall(r"([^>\[\],']+?)\s*(?=[\],']|$)", labels):
+        word = re.sub(r"[^a-z]+", "_", plain(last)).strip("_")
+        word = {"pizzeria": "pizza_restaurant", "burger_joint": "burger_restaurant", "bbq_joint": "barbecue_restaurant"}.get(word, word)
+        if word in known and word != "restaurant":
+            return word
+    return next((k for k, words in KINDS if re.search(rf"\b({words})\b", name, re.I)), "restaurant")
 
 
 def misfiled(places: list[dict], listed: list) -> list[dict]:

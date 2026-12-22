@@ -4,7 +4,10 @@ import unittest
 from unittest import mock
 
 import checks
+import evidence
 import ingest
+import lists
+import score
 import tidy
 
 
@@ -20,46 +23,103 @@ def chain_list(found):
 
 
 def fsq(id, name, lat=45.8155, lng=-122.6835, closed=None, refreshed="2026-10-01", flags=""):
-    return {"id": id, "name": name, "lat": lat, "lng": lng, "closed": closed, "refreshed": refreshed, "flags": flags}
+    return {"id": id, "names": [checks.norm(name)], "lat": lat, "lng": lng, "closed": closed, "refreshed": refreshed,
+            "doubted": any(x in flags for x in evidence.FSQ_DOUBT)}
 
 
-class Foursquare(unittest.TestCase):
-    today = dt.date(2026, 12, 21)
+def mapped(name, lat=45.8155, lng=-122.6835, checked=None, ts="2026-03-01"):
+    return {"names": [checks.norm(name)], "lat": lat, "lng": lng, "checked": checked, "ts": ts}
 
-    def test_closed_flagged_open_and_gone(self):
-        rows = [place("a", "Papa Pete's Pizza", source="Foursquare", record="f1"),
-                place("b", "Tai Chin", source="Foursquare", record="f2"),
-                place("c", "Low Bar", source="Microsoft"),
-                place("d", "Gone Grill", source="Foursquare", record="f9"),
-                place("e", "Nowhere Cafe", source="meta"),
-                place("g", "Fresh Thai", source="Foursquare", record="f4"),
-                place("h", "Burgerville", source="Foursquare", record="f5")]
-        found = {f["id"]: f for f in checks.check_fsq(rows, [
-            fsq("f1", "Papa Pete's Pizza", closed="2025-03-02"),
-            fsq("f2", "Tai Chin", flags='["closed"]'),
-            fsq("f3", "Low Bar", lat=45.8165),
-            fsq("f4", "Fresh Thai"), fsq("f5", "Burgerville")], self.today)}
-        self.assertEqual(found["a"]["result"], "closed")
-        self.assertIn("March 2025", found["a"]["note"])
-        self.assertEqual(found["b"]["result"], "lapsed")
-        self.assertEqual(found["c"]["result"], "open")  # 111 m away, same name
-        self.assertEqual(found["d"]["result"], "lapsed")  # its own Foursquare entry is gone
-        self.assertNotIn("e", found)  # Foursquare doesn't know it: says nothing
-        self.assertNotIn("g", found)  # Foursquare listing itself confirms nothing
 
-    def test_reopened_under_a_new_entry_is_not_closed(self):
-        rows = [place("a", "Papa Pete's Pizza", source="meta")]
-        found = checks.check_fsq(rows, [fsq("f1", "Papa Pete's Pizza", closed="2024-01-01"), fsq("f2", "Papa Pete's Pizza")], self.today)
-        self.assertEqual(found, [{"id": "a", "result": "open", "note": None}])
+def seen(id, name, backers=("meta",), prev=True, **more):
+    more = {"record": id, "fsq_id": None, "same_as": None, "region": "WA", "country": "US", **more}
+    return {**place(id, name, **more), "prev": prev, "backers": {b: "2026-11-01" for b in backers}}
 
-    def test_stale_entry_confirms_nothing_and_far_ones_dont_count(self):
-        rows = [place("a", "Low Bar", source="meta"), place("b", "Tai Chin", source="meta")]
-        found = checks.check_fsq(rows, [fsq("f1", "Low Bar", refreshed="2024-05-01"), fsq("f2", "Tai Chin", lat=45.83, closed="2025-01-01")], self.today)
-        self.assertEqual(found, [])
 
-    def test_gone_needs_ids_that_work(self):
-        rows = [place(str(i), f"Place {i}", source="Foursquare", record=f"x{i}") for i in range(5)]
-        self.assertEqual(checks.check_fsq(rows, [fsq("other", "Something Else")], self.today), [])
+TODAY = dt.date(2026, 12, 21)
+
+
+class Evidence(unittest.TestCase):
+    def test_foursquare_closed_flagged_live(self):
+        rows = [seen("a", "Papa Pete's Pizza", fsq_id="f1"), seen("b", "Tai Chin"), seen("c", "Low Bar"), seen("d", "Nowhere Cafe"), seen("e", "Moved Grill")]
+        evidence.attach(rows, [], [fsq("f1", "Pete", closed="2025-03-02"), fsq("f2", "Tai Chin", flags='["closed"]'), fsq("f3", "Low Bar", lat=45.8163),
+                                   fsq("f5", "Moved Grill", closed="2024-01-01"), fsq("f6", "Moved Grill")])
+        got = {r["id"]: r["fsq"] and r["fsq"]["state"] for r in rows}
+        self.assertEqual(got, {"a": "closed", "b": "doubted", "c": "live", "d": None, "e": "live"})  # e reopened under a new entry
+
+    def test_missing_ones_from_foursquare(self):
+        more = dict(kinds="['Dining and Drinking > Restaurant > Mexican Restaurant']", address=None, locality=None, region=None, postcode=None,
+                    country="US", phone=None, website=None)
+        rows = [seen("a", "Papa Pete's Pizza"), seen("b", "Taco House", category="mexican_restaurant", lat=46)]
+        found = [{**fsq(i, n, lat=la, **m), "name": n, **more} for i, n, la, m in (
+            ("f1", "Papa Pete's Pizza", 45.8155, {}), ("f2", "La Nueva", 45.9, {}), ("f3", "La Vieja", 45.95, {"refreshed": "2024-01-01"}),
+            ("f4", "La Cerrada", 45.97, {"closed": "2026-01-01"}))]
+        got = evidence.missing(rows, found, TODAY)
+        self.assertEqual([(r["id"], r["category"]) for r in got], [("fsq-f2", "mexican_restaurant")])
+        evidence.attach(got, [mapped("La Nueva", lat=45.9, checked="2026-08-01")], None)
+        self.assertEqual(score.verdict(score.base(score.signals(got, TODAY)[0])), "ok")
+        evidence.attach(got, [], None)
+        self.assertNotEqual(score.verdict(score.base(score.signals(got, TODAY)[0])), "ok")
+
+    def test_replaced_by_another_restaurant(self):
+        rows = [seen("a", "Old Diner", ("Foursquare",), address="1 Main St"), seen("b", "New Sushi", ("meta", "foursquare", "microsoft"), address="1 Main St"),
+                seen("c", "Suite Cafe", ("Foursquare",), address="1 Main St Ste 5")]
+        evidence.attach(rows, [], None)
+        self.assertEqual([r["replaced"] for r in rows], [True, False, False])
+
+    def test_years(self):
+        self.assertAlmostEqual(evidence.years("2025-12-01", TODAY), 1.0)
+        self.assertEqual(evidence.years(None, TODAY), 9.0)
+        self.assertLess(evidence.years("2026", TODAY), 1)
+
+
+class Score(unittest.TestCase):
+    def town(self, on_map=1.0):
+        """30 well-known places and two that only Foursquare has."""
+        rows = [seen(str(i), f"Known Place {chr(65 + i)}{chr(97 + i)}x", ("meta", "foursquare", "microsoft"), lat=45 + i / 100) for i in range(26)]
+        rows += [seen("ghost", "Ghost Diner", ("foursquare",), source="Foursquare", status=None, confidence=0.77, prev=False, lat=46),
+                 seen("real", "Real Diner", ("foursquare",), source="Foursquare", status=None, confidence=0.77, prev=False, lat=46.1)]
+        osm = [mapped(r["name"], lat=r["lat"]) for r in rows[: int(26 * on_map)]] + [mapped("Real Diner", lat=46.1, checked="2026-09-01")]
+        evidence.attach(rows, osm, None)
+        return {r["id"]: score.base(x) for r, x in zip(rows, score.signals(rows, TODAY))}
+
+    def test_backed_beats_alone_and_a_fresh_map_helps(self):
+        z = self.town()
+        self.assertGreater(z["0"], z["real"])
+        self.assertGreater(z["real"], z["ghost"] + 1)
+        self.assertEqual(score.verdict(z["0"]), "ok")
+        self.assertNotEqual(score.verdict(z["ghost"]), "ok")
+
+    def test_missing_from_a_thin_map_says_little(self):
+        self.assertGreater(self.town(on_map=0.2)["ghost"], self.town(on_map=1.0)["ghost"])
+
+    def test_official_list_counts_by_how_whole_it_is(self):
+        rows = [seen(str(i), f"Known Place {chr(65 + i)}{chr(97 + i)}x", lat=45 + i / 100) for i in range(26)] + [seen("x", "Unlisted Cafe", lat=46)]
+        evidence.attach(rows, [], None)
+        z = [4.0] * 26 + [0.0]
+        whole = [(r["name"], r["lat"], r["lng"]) for r in rows[:26]]
+        self.assertEqual(score.judge_list(rows, z, (whole, []), None)[26][0], "missing")
+        self.assertLess(score.judge_list(rows, z, (whole, []), None)[26][1], -1.2)
+        self.assertIsNone(score.judge_list(rows, z, (whole[:4], []), None)[26])  # a list of a few says nothing about the rest
+        shut = score.judge_list(rows, z, (whole, [("Unlisted Cafe", 46, -122.6835)]), "The city says so.")[26]
+        self.assertEqual((shut[0], shut[2]), ("closed", "The city says so."))
+
+    def test_reason(self):
+        r = seen("a", "A Place"); r["fsq"] = {"state": "closed", "date": "2025-03-02"}
+        x = {"fsq_closed": 1.0, "fsq_doubted": 0.0, "alone": 0.0}
+        self.assertEqual(score.reason(r, x, [], TODAY), "Foursquare marked it closed in March 2025.")
+        self.assertEqual(score.reason(r, x, ["Its license ran out."], TODAY), "Its license ran out.")
+
+
+class Lists(unittest.TestCase):
+    def test_madrid_coordinates(self):
+        lat, lng = lists._utm30(440554.59, 4475338.53)
+        self.assertAlmostEqual(lat, 40.4266, places=2)
+        self.assertAlmostEqual(lng, -3.7009, places=2)
+
+    def test_points_skip_what_has_no_spot(self):
+        rows = [{"n": "A", "m": "B", "la": "1", "lo": "2"}, {"n": "C", "la": "", "lo": "2"}, {"n": "[ND]", "la": "1", "lo": "2"}]
+        self.assertEqual(sorted(lists._pts(rows, ("n", "m"), "la", "lo")), [("A", 1.0, 2.0), ("B", 1.0, 2.0)])
 
 
 class Tidy(unittest.TestCase):
@@ -120,10 +180,10 @@ class Checks(unittest.TestCase):
         self.assertTrue(checks.is_weak(place("a", "A", country="JP", source="Foursquare", confidence=0.99)))
 
     def test_crowded_squares_keep_the_surest(self):
-        rows = [{**place(str(i), f"P{i}", confidence=i / 10), "weak": i < 5, "same_as": None} for i in range(10)]
-        rows.append({**place("d", "P9"), "weak": False, "same_as": "9"})
+        rows = [{**place(str(i), f"P{i}"), "score": i / 10, "same_as": None} for i in range(10)]
+        rows.append({**place("d", "P9"), "score": 5.0, "same_as": "9"})
         with mock.patch.object(ingest, "MOST", 3):
-            self.assertEqual({r["id"] for r in ingest.leave_out(rows, {"0"})}, {"0", "9", "8"})
+            self.assertEqual({r["id"] for r in ingest.leave_out(rows)}, {"9", "8", "7"})
 
     def test_chain_lists(self):
         shops = [place(str(i), "Papa Murphy's | Take 'N' Bake Pizza", lat=45 + i / 10) for i in range(6)]
@@ -134,12 +194,6 @@ class Checks(unittest.TestCase):
         self.assertEqual(r, {**{str(i): "open" for i in range(6)}, "gone": "closed"})
         with chain_list(found[:3]):  # a list with holes says nothing
             self.assertEqual(checks.check_chains([*shops, gone]), [])
-
-    def test_old_entries(self):
-        old = place("a", "A", source="Foursquare", updated="2025-04-23")
-        new = place("b", "B", source="Foursquare", updated="2026-11-13")
-        r = checks.check_old([old, new, {**old, "id": "c"}], {"c"}, dt.date(2026, 12, 19))
-        self.assertEqual([(x["id"], x["note"]) for x in r], [("a", "Nothing has confirmed it since April 2025.")])
 
     def test_names_in_other_scripts(self):
         for a, b, same in [("スターバックス コーヒー 渋谷店", "スターバックスコーヒー", True), ("松屋", "松屋 新宿店", True), ("Café Ñandú", "Cafe Nandu", True),

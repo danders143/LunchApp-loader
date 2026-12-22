@@ -18,8 +18,11 @@ Manual run (e.g. from a Mac when Actions is unavailable):
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures
+import datetime as dt
 import json
+import math
 import os
 import re
 import sys
@@ -30,39 +33,30 @@ import urllib.request
 import duckdb
 
 import checks
+import evidence
+import lists
+import score
 import tidy
 
 S3_BUCKET = "overturemaps-us-west-2"
 BATCH = 400
 
-# Everything that serves food: restaurants, casual eateries (delis, bakeries, food trucks, cafes...),
-# coffee and juice spots, and bars and breweries, which are often restaurants too. tidy.serves_food()
-# then leaves out the few that aren't, like a distillery without a kitchen.
-FOOD_FILTER = """
-  (taxonomy.hierarchy[1] = 'food_and_drink' OR taxonomy.primary = 'pizza_delivery_service')
-  AND coalesce(operating_status, 'open') = 'open'
-  AND coalesce(confidence, 0) >= 0.4
-  AND names.primary IS NOT NULL
-"""
-
-
-# Restaurants that Overture has under another trade ("Tomo Sushi" as a legal service).
-OTHER_FILTER = """
-  coalesce(taxonomy.hierarchy[1], '') <> 'food_and_drink' AND coalesce(taxonomy.primary, '') <> 'pizza_delivery_service'
-  AND coalesce(operating_status, 'open') = 'open'
-  AND coalesce(confidence, 0) >= 0.6
-  AND names.primary IS NOT NULL
-"""
-
-
-def latest_release() -> str:
+def releases() -> tuple[str, str | None]:
+    """The newest Overture release and the one before it. Overture keeps two online."""
     url = f"https://{S3_BUCKET}.s3.amazonaws.com/?list-type=2&prefix=release/&delimiter=/"
     with urllib.request.urlopen(url, timeout=30) as r:
         xml = r.read().decode()
-    releases = sorted(re.findall(r"<Prefix>release/([0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+)/</Prefix>", xml))
-    if not releases:
+    found = sorted(re.findall(r"<Prefix>release/([0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+)/</Prefix>", xml))
+    if not found:
         raise RuntimeError("no Overture releases found")
-    return releases[-1]
+    return found[-1], found[-2] if len(found) > 1 else None
+
+
+def connect() -> duckdb.DuckDBPyConnection:
+    con = duckdb.connect()
+    con.execute("INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs;")
+    con.execute("SET s3_region = 'us-west-2'; SET enable_progress_bar = false; SET http_retries = 5;")
+    return con
 
 
 class Api:
@@ -134,48 +128,6 @@ def box(cells: list[dict]) -> tuple[float, float, float, float]:
     return min(a for a, _ in sw), min(b for _, b in sw), max(a for a, _ in sw) + SQUARE, max(b for _, b in sw) + SQUARE
 
 
-def extract(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], which: str = FOOD_FILTER) -> list[dict]:
-    south, west, north, east = box(cells)
-    ids = ", ".join(f"({c['row']}, {c['col']})" for c in cells)
-    path = f"s3://{S3_BUCKET}/release/{release}/theme=places/type=place/*"
-    sql = f"""
-      WITH src AS (
-        SELECT * FROM read_parquet('{path}', hive_partitioning = 1)
-        WHERE bbox.xmin BETWEEN {west - 0.001} AND {east + 0.001}
-          AND bbox.ymin BETWEEN {south - 0.001} AND {north + 0.001}
-          AND {which}
-      )
-      SELECT
-        id,
-        names.primary AS name,
-        taxonomy.primary AS category,
-        basic_category,
-        confidence,
-        addresses[1].freeform AS address,
-        addresses[1].locality AS locality,
-        addresses[1].region AS region,
-        addresses[1].postcode AS postcode,
-        addresses[1].country AS country,
-        phones[1] AS phone,
-        websites[1] AS website,
-        brand.names.primary AS brand,
-        ST_Y(geometry) AS lat,
-        ST_X(geometry) AS lng,
-        sources[1].dataset AS source,
-        sources[1].record_id AS record,
-        left(sources[1].update_time, 10) AS updated,
-        operating_status AS status
-      FROM src
-      WHERE (floor(ST_Y(geometry) / {SQUARE})::INT, floor((ST_X(geometry) + 180) / {SQUARE})::INT) IN ({ids})
-    """
-    cur = con.execute(sql)
-    cols = [d[0] for d in cur.description]
-    rows = [dict(zip(cols, row)) for row in cur.fetchall()]
-    for r in rows:
-        r["name"] = tidy.real_name(r["name"], r["brand"], r["source"])
-    return rows if which != FOOD_FILTER else [r for r in rows if tidy.serves_food(r["name"], r["category"])]
-
-
 def address_points(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], rows: list[dict]) -> dict:
     """Where the places' addresses are, from Overture's address map (about 40 countries)."""
     keys = {(k[0], k[2]) for r in rows if (k := tidy.address_key(r["address"], r["postcode"]))}
@@ -208,15 +160,15 @@ def clean(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], rows:
 MOST = 10000
 
 
-def leave_out(rows: list[dict], confirmed: set[str]) -> list[dict]:
-    """Keeps the surest places of a very crowded square: confirmed ones first, then by source and confidence."""
+def leave_out(rows: list[dict]) -> list[dict]:
+    """Keeps the surest places of a very crowded square."""
     squares: dict[tuple, list[dict]] = {}
     for r in rows:
         squares.setdefault((r["lat"] // SQUARE, (r["lng"] + 180) // SQUARE), []).append(r)
     kept = []
     for square in squares.values():
         if len(square) > MOST:
-            square.sort(key=lambda r: (r["same_as"] is not None, r["id"] not in confirmed, r["weak"], -(r["confidence"] or 0)))
+            square.sort(key=lambda r: (r["same_as"] is not None, -r["score"]))
             print(f"  crowded square: kept {MOST} of {len(square)}")
         kept += square[:MOST]
     ids = {r["id"] for r in kept}
@@ -232,104 +184,124 @@ def optional(what: str, fetch):
         return None
 
 
-def run_checks(api: Api, cells: list[dict], rows: list[dict], licenses: list[dict] | None, osm: tuple | None,
-               local: dict[str, tuple[list, list]], fsq: list[dict] | None = None) -> None:
-    """Looks every place up elsewhere. A source that is down keeps its findings from last time."""
-    ids = [c["id"] for c in cells]
-    confirmed: set[str] = set()
+def weigh(rows: list[dict], area: tuple, licenses: list[dict] | None, today: dt.date) -> None:
+    """Sets each place's `score` (log odds that it's open) and `note` (why it's doubtful). See score.py."""
+    signals = score.signals(rows, today)
+    for r, x in zip(rows, signals):
+        r["score"], r["said"] = score.base(x), []
 
-    def save(source: str, find) -> None:
-        found = optional(source, find)
-        if found is None:
-            return
-        confirmed.update(f["id"] for f in found if f["result"] == "open")
-        for i in range(0, max(len(found), 1), 2000):
-            api.call({"action": "checks", "cells": ids, "source": source, "reset": i == 0, "rows": found[i : i + 2000]})
-        n = {k: sum(f["result"] == k for f in found) for k in ("open", "closed", "lapsed")}
-        print(f"  {source}: {n}")
+    def add(source: str, found: list[dict] | None) -> None:
+        by = {f["id"]: f for f in found or []}
+        for r in rows:
+            if f := by.get(r["id"]):
+                r["score"] += score.SAYS.get((source, f["result"]), 0.0)
+                if f["result"] != "open" and f["note"]:
+                    r["said"].append(f["note"])
 
-    if osm:
-        save("osm", lambda: checks.check_osm(rows, *osm))
-    for name, found in local.items():
-        save(name, lambda: checks.check_list(rows, *found, checks.LISTS[name][3]))
+    add("chain", optional("chain", lambda: checks.check_chains(rows)))
     if licenses and any((r["region"] or "").endswith("OR") for r in rows):
-        save("olcc", lambda: checks.check_olcc(rows, licenses))
-    save("chain", lambda: checks.check_chains(rows))
-    if fsq:
-        save("fsq", lambda: checks.check_fsq(rows, fsq))
-    if osm:
-        save("old", lambda: checks.check_old(rows, confirmed))
+        add("olcc", optional("olcc", lambda: checks.check_olcc(rows, licenses)))
+    add("osm_gone", [{"id": r["id"], "result": "closed", "note": "OpenStreetMap lists it as closed."} for r in rows if r["osm_gone"]])
+    for name, (where, _, _, note) in lists.LISTS.items():
+        if lists.overlaps(area, where) and (found := optional(name, lambda: lists.fetch(name, area))):
+            words = score.judge_list(rows, [r["score"] for r in rows], found, note)
+            print(f"  {name}: {dict(collections.Counter(w[0] if w else 'no word' for w in words))}")
+            for r, w in zip(rows, words):
+                if w:
+                    r["score"] += w[1]
+                    if w[2]:
+                        r["said"].append(w[2])
+    for r, x in zip(rows, signals):
+        r["note"] = score.reason(r, x, r["said"], today)
+        r["score"] = round(max(-9.0, min(9.0, r["score"])), 2)
+    # Two entries of one restaurant: the one that stays is as sure as the surer one.
+    main_ = {r["id"]: r for r in rows}
+    for r in rows:
+        if m := main_.get(r["same_as"]):
+            m["score"] = max(m["score"], r["score"])
+
+
+KEEP = ("id", "name", "category", "basic_category", "confidence", "address", "locality", "region", "postcode", "country", "phone",
+        "website", "brand", "lat", "lng", "source", "same_as", "weak", "score", "note", "prev")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["all", "pending"], default="all")
-    ap.add_argument("--release", default="")
+    ap.add_argument("--dry", action="store_true", help="score everything, write nothing, print what would show")
     args = ap.parse_args()
 
     api = Api(os.environ["INGEST_FUNCTION_URL"])
-    release = args.release or latest_release()
-    print(f"Overture release: {release}")
+    release, before = releases()
+    print(f"Overture releases: {release}, before it {before}")
 
     cells = api.call({"action": "cells", "mode": args.mode})["cells"]
     groups = blocks(cells)
     print(f"{len(cells)} squares to sync, in {len(groups)} blocks")
+    if not cells:
+        return 0
 
-    con = duckdb.connect()
-    con.execute("INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs;")
-    con.execute("SET s3_region = 'us-west-2'; SET enable_progress_bar = false;")
-
-    licenses = None
-    if cells:
+    con, today = connect(), dt.date.today()
+    started = time.time()
+    evidence.read_places(con, release, before, [box(g) for g in groups])
+    print(f"Read {con.execute('SELECT count(*) FROM src').fetchone()[0]} places and who backs them in {time.time() - started:.0f}s")
+    licenses = optional("Oregon licenses", checks.fetch_olcc)
+    fsq_on = False
+    if token := os.environ.get("FSQ_TOKEN"):
         try:
-            licenses = checks.fetch_olcc()
-        except Exception as e:
-            print(f"Oregon licenses unavailable: {e}", file=sys.stderr)
-
-    # Foursquare's open places, once for the whole run (Apache 2.0; FSQ_TOKEN is the owner's free Places Portal token).
-    fsq_all = None
-    if cells and os.environ.get("FSQ_TOKEN"):
-        started = time.time()
-        try:
-            fsq_all = checks.fetch_fsq(con, os.environ["FSQ_TOKEN"], *box(cells))
+            evidence.open_fsq(con, token)
+            fsq_on = True
         except Exception as e:  # the message, never the token
-            print(f"  fsq unavailable: {type(e).__name__}: {str(e).replace(os.environ['FSQ_TOKEN'], '***')[:300]}", file=sys.stderr)
-        print(f"Foursquare: {len(fsq_all or [])} places in {time.time() - started:.0f}s")
+            print(f"  Foursquare unavailable: {type(e).__name__}: {str(e).replace(token, '***')[:300]}", file=sys.stderr)
 
     background = concurrent.futures.ThreadPoolExecutor(1)
-    failures = 0
+    failures, seen = 0, collections.Counter()
     for n, group in enumerate(groups, 1):
         started = time.time()
-        ids = [c["id"] for c in group]
+        ids, area = [c["id"] for c in group], box(group)
+        squares = {(c["row"], c["col"]) for c in group}
+        mine = lambda r: (math.floor(r["lat"] / SQUARE), math.floor((r["lng"] + 180) / SQUARE)) in squares
         try:
-            # The slowest part runs alongside the rest.
-            waiting = background.submit(checks.fetch_osm, *box(group))
-            rows = extract(con, release, group)
-            osm = optional("osm", waiting.result)
-            local = {name: found for name, (where, *_) in checks.LISTS.items() if checks.overlaps(box(group), where)
-                     and (found := optional(name, lambda: checks.fetch_list(name)))}
-            listed = (osm[0] if osm else []) + [x for found in local.values() for x in found[0]]
-            if listed:
-                rows += tidy.misfiled(extract(con, release, group, OTHER_FILTER), listed)
-            confirmed = clean(con, release, group, rows, listed)
+            waiting = background.submit(evidence.fetch_osm_gone, area)  # the slowest part runs alongside
+            rows = [r for r in evidence.rows_in(con, area) if mine(r)]
+            osm = evidence.fetch_osm(con, area)
+            fsq = optional("Foursquare", lambda: evidence.fetch_fsq(con, area)) if fsq_on else None
+            listed = [(x, o["lat"], o["lng"]) for o in osm for x in o["names"]]
+            rows += tidy.misfiled([r for r in evidence.rows_in(con, area, misfiled=True) if mine(r)], listed)
+            if fsq:
+                rows += [r for r in evidence.missing(rows, fsq, today) if mine(r)]
+            clean(con, release, group, rows, listed)
+            evidence.attach(rows, osm, fsq, waiting.result())
             for r in rows:
                 r["weak"] = checks.is_weak(r)
-            rows = leave_out(rows, confirmed)
+            weigh(rows, area, licenses, today)
+            # What Overture doesn't have comes in only if it's sure by itself.
+            new = sum(bool(r.get("added")) for r in rows)
+            rows = [r for r in rows if not r.get("added") or score.verdict(r["score"]) == "ok" and not r["same_as"]]
+            kept = {r["id"] for r in rows}
+            for r in rows:
+                if r["same_as"] not in kept:
+                    r["same_as"] = None
+            rows = leave_out(rows)
+            print(f"  {sum(bool(r.get('added')) for r in rows)} of {new} restaurants added that only Foursquare's file has")
+            tally = collections.Counter(score.verdict(r["score"]) for r in rows if not r["same_as"])
+            seen += tally
             upserted = 0
-            for i in range(0, len(rows), BATCH):
-                upserted += api.call({"action": "upsert", "release": release, "rows": rows[i : i + BATCH]})["upserted"]
-            south, west, north, east = box(group)
-            fsq = [f for f in fsq_all if south - 0.01 <= f["lat"] <= north + 0.01 and west - 0.01 <= f["lng"] <= east + 0.01] if fsq_all else None
-            run_checks(api, group, rows, licenses, osm, local, fsq)
-            removed = api.call({"action": "finish", "cells": ids, "release": release})["removed"]
-            print(f"block {n}: {len(group)} squares, {upserted} places, {removed} removed in {time.time() - started:.1f}s")
+            if not args.dry:
+                for i in range(0, len(rows), BATCH):
+                    batch = [{k: r[k] for k in KEEP} for r in rows[i : i + BATCH]]
+                    upserted += api.call({"action": "upsert", "release": release, "rows": batch})["upserted"]
+                api.call({"action": "finish", "cells": ids, "release": release})
+            print(f"block {n}: {len(group)} squares, {len(rows)} entries, {upserted} saved, {dict(tally)} in {time.time() - started:.0f}s", flush=True)
         except Exception as e:  # keep going with the others
             failures += 1
-            print(f"block {n} FAILED: {type(e).__name__}", file=sys.stderr)
-            try:
-                api.call({"action": "fail", "cells": ids, "error": str(e)})
-            except Exception:
-                pass
+            print(f"block {n} FAILED: {type(e).__name__}: {str(e)[:200] if args.dry else ''}", file=sys.stderr)
+            if not args.dry:
+                try:
+                    api.call({"action": "fail", "cells": ids, "error": str(e)})
+                except Exception:
+                    pass
+    print(f"In all: {dict(seen)}")
     return 1 if failures else 0
 
 
