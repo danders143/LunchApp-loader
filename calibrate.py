@@ -82,7 +82,7 @@ def gaps(rows, fsq, osm, is_open, today) -> str:
     more = evidence.missing(rows, fsq, today)
     evidence.attach(more, osm, None)
     town = score.signals(rows + more, today)[len(rows):]
-    sure = [r for r, x in zip(more, town) if score.verdict(score.base(x)) == "ok"]
+    sure = [r for r, x in zip(more, town) if score.chance(score.base(x)) >= score.ADD]
     on = lambda rs: sum(is_open.find(r["n"], r["lat"], r["lng"]) is not None for r in rs)
     return f"; {len(more)} only in Foursquare's file ({on(more)} on the list), {len(sure)} of them sure ({on(sure)} on the list)"
 

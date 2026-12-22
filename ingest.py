@@ -277,7 +277,7 @@ def main() -> int:
             weigh(rows, area, licenses, today)
             # What Overture doesn't have comes in only if it's sure by itself.
             new = sum(bool(r.get("added")) for r in rows)
-            rows = [r for r in rows if not r.get("added") or score.verdict(r["score"]) == "ok" and not r["same_as"]]
+            rows = [r for r in rows if not r.get("added") or score.chance(r["score"]) >= score.ADD and not r["same_as"]]
             kept = {r["id"] for r in rows}
             for r in rows:
                 if r["same_as"] not in kept:
