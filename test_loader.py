@@ -67,6 +67,13 @@ class Evidence(unittest.TestCase):
         evidence.attach(rows, [], None)
         self.assertEqual([r["replaced"] for r in rows], [True, False, False])
 
+    def test_busy_map_servers_are_left_alone(self):
+        with mock.patch.object(evidence, "_silent", 0), mock.patch.object(evidence.time, "sleep"), \
+                mock.patch.object(evidence.urllib.request, "urlopen", side_effect=OSError) as ask:
+            for _ in range(5):
+                self.assertEqual(evidence.fetch_osm_gone((45, -123, 46, -122)), [])
+        self.assertEqual(ask.call_count, 4)  # two areas, two servers each
+
     def test_years(self):
         self.assertAlmostEqual(evidence.years("2025-12-01", TODAY), 1.0)
         self.assertEqual(evidence.years(None, TODAY), 9.0)

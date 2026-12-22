@@ -165,17 +165,28 @@ def fetch_osm(con, box: tuple) -> list[dict]:
     return rows
 
 
+_silent = 0  # how many areas in a row got no answer
+
+
 def fetch_osm_gone(box: tuple) -> list[tuple]:
-    """Places volunteers tagged as closed ("disused:amenity"). A bonus: without an answer the score does without."""
+    """Places volunteers tagged as closed ("disused:amenity"). A bonus: the score does without when the public servers
+    are too busy, and after two areas without an answer the rest of the run doesn't ask."""
+    global _silent
+    if _silent >= 2:
+        return []
     s, w, n, e = box
-    q = f"""[out:json][timeout:40];nwr({s},{w},{n},{e})[~"^({checks.GONE}):(amenity|shop)$"~"{checks.EATS}|{checks.SHOPS}"];out tags center;"""
+    q = f"""[out:json][timeout:25];nwr({s},{w},{n},{e})[~"^({checks.GONE}):(amenity|shop)$"~"{checks.EATS}|{checks.SHOPS}"];out tags center;"""
     for url in checks.OVERPASS:
         try:
             req = urllib.request.Request(url, data=urllib.parse.urlencode({"data": q}).encode(), headers=checks.UA)
-            with urllib.request.urlopen(req, timeout=45) as r:
-                return checks.split_osm(json.load(r)["elements"])[1]
+            with urllib.request.urlopen(req, timeout=30) as r:
+                found = checks.split_osm(json.load(r)["elements"])[1]
+            _silent = 0
+            return found
         except Exception:
             time.sleep(1)
+    _silent += 1
+    print("  OpenStreetMap's closed tags: no answer", flush=True)
     return []
 
 
