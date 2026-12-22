@@ -1,0 +1,35 @@
+name: How good is the list
+
+on:
+  schedule:
+    # The day after the monthly refresh: measure the score against official lists and send the totals.
+    - cron: "0 9 26 * *"
+  workflow_dispatch:
+    inputs:
+      what:
+        description: "report (measure today's weights) | fit (try new ones, change nothing)"
+        required: false
+        default: "report"
+
+permissions: {}
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      WHAT: ${{ inputs.what || 'report' }}
+      INGEST_FUNCTION_URL: https://rxleleuzebjcjnmbtwxt.supabase.co/functions/v1/ingest
+      FSQ_TOKEN: ${{ secrets.FSQ_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt numpy==2.2.1
+      - run: python calibrate.py "--$WHAT"
