@@ -9,6 +9,7 @@ nothing away, and an official list of a whole city says a lot.
 """
 from __future__ import annotations
 
+import collections
 import datetime as dt
 import json
 import math
@@ -33,10 +34,31 @@ def known(rows: list[dict]) -> list[dict]:
     return sure if len(sure) >= 20 else [r for r in rows if r["prev"] and len(r["backers"]) >= 2]
 
 
+class Around:
+    """How complete a source is near a spot: its share of the known places in the tiles around (each 0.05 degrees,
+    3 to 5 km), leaning on the share everywhere when there are few. A county's list ends at the county line."""
+
+    def __init__(self, sure: list[dict], has: list[bool], usual: float):
+        self.n, self.k = collections.Counter(), collections.Counter()
+        for r, h in zip(sure, has):
+            self.n[self.tile(r)] += 1
+            self.k[self.tile(r)] += h
+        self.all = share(sum(has), len(has), usual)
+
+    @staticmethod
+    def tile(r: dict) -> tuple[int, int]:
+        return math.floor(r["lat"] * 20), math.floor(r["lng"] * 20)
+
+    def of(self, r: dict) -> float:
+        a, b = self.tile(r)
+        near = [(a + i, b + j) for i in (-1, 0, 1) for j in (-1, 0, 1)]
+        return min(0.93, share(sum(self.k[t] for t in near), sum(self.n[t] for t in near), self.all))
+
+
 def signals(rows: list[dict], today: dt.date) -> list[dict[str, float]]:
     """What speaks for and against each place (see evidence.attach). Everything here exists worldwide."""
     sure = known(rows)
-    osm_has = share(sum(r["osm"] is not None for r in sure), len(sure), 0.6)
+    osm_has = Around(sure, [r["osm"] is not None for r in sure], 0.6)
     meta = [r for r in rows if r["source"] == "meta"]
     # Overture only says "open" in some countries. Where it does, not saying it is a bad sign.
     says_open = sum(r["status"] == "open" for r in meta) > 0.2 * max(1, len(meta))
@@ -55,7 +77,7 @@ def signals(rows: list[dict], today: dt.date) -> list[dict[str, float]]:
             "meta_confidence": conf if own == "meta" else 0.0, "meta_not_open": says_open and own == "meta" and r["status"] != "open",
             "foursquare_age": min(3.0, years(by["foursquare"], today)) if "foursquare" in by else 0.0,
             "microsoft_old": "microsoft" in by and years(by["microsoft"], today) > 1.5,
-            "osm": osm is not None, "not_in_osm": math.log(1 - osm_has) if osm is None else 0.0,
+            "osm": osm is not None, "not_in_osm": math.log(1 - osm_has.of(r)) if osm is None else 0.0,
             "osm_checked": osm is not None and years(osm["checked"], today) < 2, "osm_edited": osm is not None and years(osm["ts"], today) < 2,
             "osm_old": osm is not None and years(osm["ts"], today) > 5,
             "alone": len(by) <= 1 and osm is None, "replaced": bool(r["replaced"]),
@@ -93,19 +115,18 @@ def judge_list(rows: list[dict], z: list[float], found: tuple[list, list], note:
     How much depends on the share of surely open places around that the list has."""
     is_open, gone = points(found[0]), points(found[1])
     has = [is_open.find(r["n"], r["lat"], r["lng"]) is not None for r in rows]
-    sure = [h for h, v in zip(has, z) if v > 2.5]
-    whole = min(0.93, share(sum(sure), len(sure), 0.3))
-    if whole < 0.15:  # hardly anything matches: another kind of list, or other names
-        return [None] * len(rows)
-    yes, no = math.log(whole / LISTED_BY_ACCIDENT), math.log((1 - whole) / (1 - LISTED_BY_ACCIDENT))
+    sure = [(r, h) for r, h, v in zip(rows, has, z) if v > 2.5]
+    whole = Around([r for r, _ in sure], [h for _, h in sure], 0.3)
     out: list = []
     for r, h in zip(rows, has):
+        part = whole.of(r)
+        no = math.log((1 - part) / (1 - LISTED_BY_ACCIDENT))
         if h:
-            out.append(("open", yes, None))
+            out.append(("open", math.log(max(part, 0.3) / LISTED_BY_ACCIDENT), None))
         elif found[1] and gone.find(r["n"], r["lat"], r["lng"]):
             out.append(("closed", no - 2.0, note))
-        else:
-            out.append(("missing", no, None) if no < -0.3 else None)
+        else:  # most known places around are on it, or it says nothing
+            out.append(("missing", no, None) if part > 0.4 else None)
     return out
 
 

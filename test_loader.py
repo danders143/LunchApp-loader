@@ -104,6 +104,15 @@ class Score(unittest.TestCase):
         shut = score.judge_list(rows, z, (whole, [("Unlisted Cafe", 46, -122.6835)]), "The city says so.")[26]
         self.assertEqual((shut[0], shut[2]), ("closed", "The city says so."))
 
+    def test_a_list_ends_at_its_border(self):
+        a = [seen(f"a{i}", f"Known Place {chr(65 + i)}{chr(97 + i)}x", lat=45 + i / 1000) for i in range(26)]
+        b = [seen(f"b{i}", f"Other Spot {chr(65 + i)}{chr(97 + i)}q", lat=46 + i / 1000) for i in range(26)]
+        rows = a + b + [seen("in", "Unlisted Cafe", lat=45.01), seen("out", "Unlisted Diner", lat=46.01)]
+        evidence.attach(rows, [], None)
+        got = score.judge_list(rows, [4.0] * 52 + [0.0, 0.0], ([(r["name"], r["lat"], r["lng"]) for r in a], []), None)
+        self.assertEqual(got[52][0], "missing")
+        self.assertIsNone(got[53])
+
     def test_reason(self):
         r = seen("a", "A Place"); r["fsq"] = {"state": "closed", "date": "2025-03-02"}
         x = {"fsq_closed": 1.0, "fsq_doubted": 0.0, "alone": 0.0}
