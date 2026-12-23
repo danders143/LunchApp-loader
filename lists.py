@@ -355,6 +355,9 @@ LISTS: dict[str, tuple] = {
     "hong_kong": ((22.15, 113.83, 22.57, 114.41), hong_kong, 10000, None),
     "victoria": ((-39.20, 140.90, -33.90, 150.10), victoria, 6000, None),
 }
+# These still have 11 to 23% of the places Foursquare saw close one to three years ago; the others 1 to 5% (the UK up to 9%
+# in some cities; `calibrate.py --lists`, Dec 2026). They add to the score like the others, without the last word.
+SLOW = {"france", "madrid"}
 _files: dict = {}
 
 

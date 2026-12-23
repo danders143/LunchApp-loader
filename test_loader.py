@@ -111,6 +111,36 @@ class Score(unittest.TestCase):
         shut = score.judge_list(rows, z, (whole, [("Unlisted Cafe", 46, -122.6835)]), "The city says so.")[26]
         self.assertEqual((shut[0], shut[2]), ("closed", "The city says so."))
 
+    def test_an_official_list_has_the_last_word(self):
+        x = dict.fromkeys(("fsq_closed", "fsq_doubted", "replaced", "osm_checked"), 0.0)
+        says = lambda z, word, **more: score.verdict(score.settle(z, {**x, **{k: 1.0 for k in more if k in x}}, word, **{k: v for k, v in more.items() if k not in x}))
+        self.assertEqual(says(-3.0, "open"), "ok")
+        self.assertEqual(says(2.0, "closed"), "hidden")
+        self.assertEqual(says(-0.5, None), "faded")
+        self.assertEqual(score.settle(3.0, x, "open"), 3.0)
+        self.assertGreaterEqual(score.chance(score.settle(-1.0, x, "open", added=True)), score.ADD)
+        # Something else says it closed, or somebody went and saw it open.
+        for k in ("fsq_closed", "fsq_doubted", "replaced", "doubted"):
+            self.assertEqual(says(-1.0, "open", **{k: True}), "faded", k)
+        self.assertEqual(says(0.0, "closed", osm_checked=True), "faded")
+
+    def test_the_last_word_is_for_exact_names(self):
+        rows = [seen("a", "Luna Pizza"), seen("b", "Luna Pizza Kitchen", lat=45.9)]
+        evidence.attach(rows, [], None)
+        got = score.judge_list(rows, [0.0, 0.0], ([("Luna Pizza", r["lat"], r["lng"]) for r in rows], []), None)
+        self.assertEqual([(w[0], w[3]) for w in got], [("open", True), ("open", False)])
+
+    def test_weigh_settles_but_not_by_a_slow_list(self):
+        rows = [seen("a", "Lone Diner", ("foursquare",), source="Foursquare", status=None, confidence=0.4, prev=False)]
+        evidence.attach(rows, [], None)
+        found = ([("Lone Diner", rows[0]["lat"], rows[0]["lng"])], [])
+        none = mock.patch.multiple(checks, check_chains=lambda r: [])
+        for slow, want in ((set(), "ok"), ({"clark"}, "faded")):
+            with none, mock.patch.object(lists, "fetch", lambda n, a: found), mock.patch.object(lists, "SLOW", slow), \
+                    mock.patch.object(score, "base", lambda x: -3.0), mock.patch("builtins.print"):
+                ingest.weigh(rows, (45.81, -122.69, 45.82, -122.68), None, TODAY)
+            self.assertEqual(score.verdict(rows[0]["score"]), want)
+
     def test_a_list_ends_at_its_border(self):
         a = [seen(f"a{i}", f"Known Place {chr(65 + i)}{chr(97 + i)}x", lat=45 + i / 1000) for i in range(26)]
         b = [seen(f"b{i}", f"Other Spot {chr(65 + i)}{chr(97 + i)}q", lat=46 + i / 1000) for i in range(26)]

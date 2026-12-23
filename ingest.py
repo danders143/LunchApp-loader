@@ -188,13 +188,14 @@ def weigh(rows: list[dict], area: tuple, licenses: list[dict] | None, today: dt.
     """Sets each place's `score` (log odds that it's open) and `note` (why it's doubtful). See score.py."""
     signals = score.signals(rows, today)
     for r, x in zip(rows, signals):
-        r["score"], r["said"] = score.base(x), []
+        r["score"], r["said"], r["doubted"], r["official"] = score.base(x), [], False, None
 
     def add(source: str, found: list[dict] | None) -> None:
         by = {f["id"]: f for f in found or []}
         for r in rows:
             if f := by.get(r["id"]):
                 r["score"] += score.SAYS.get((source, f["result"]), 0.0)
+                r["doubted"] |= f["result"] != "open"
                 if f["result"] != "open" and f["note"]:
                     r["said"].append(f["note"])
 
@@ -211,6 +212,16 @@ def weigh(rows: list[dict], area: tuple, licenses: list[dict] | None, today: dt.
                     r["score"] += w[1]
                     if w[2]:
                         r["said"].append(w[2])
+                    if w[3] and name not in lists.SLOW and r["official"] != "open":  # two lists: the one that has it open counts
+                        r["official"] = w[0]
+    settled = collections.Counter()
+    for r, x in zip(rows, signals):
+        z = score.settle(r["score"], x, r["official"], bool(r.get("added")), r["doubted"])
+        if score.verdict(z) != score.verdict(r["score"]):
+            settled[f"{score.verdict(r['score'])} to {score.verdict(z)}"] += 1
+        r["score"] = z
+    if settled:
+        print(f"  settled by an official list: {dict(settled)}")
     for r, x in zip(rows, signals):
         r["note"] = score.reason(r, x, r["said"], today)
         r["score"] = round(max(-9.0, min(9.0, r["score"])), 2)

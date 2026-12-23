@@ -8,7 +8,8 @@ square at a time, on the 25th of every month, and works out how likely each one 
    in the release before, OpenStreetMap and when somebody last looked, Foursquare's closing
    dates and flags, and another restaurant at the same address.
 3. **The score** (`score.py`, `weights.json`) adds it up to one number. A source that lacks a place counts by how
-   complete it is around there. Where a government publishes who serves food (`lists.py`), that list has its say too.
+   complete it is around there. Where a government publishes who serves food (`lists.py`), that list has its say too, and
+   the last word on places it names exactly, unless something else says they closed or the list is known to be slow.
 4. **The verdict** is made on the server, after adding what people reported: shown, faded, hidden, or removed.
 
 `calibrate.py` fits the weights to official lists of 20 cities in 7 countries, always tests them on countries they weren't

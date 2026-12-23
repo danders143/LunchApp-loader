@@ -54,7 +54,7 @@ def load(con, fsq_on: bool, today: dt.date, only: list[str] | None = None) -> di
                 found = asked[name].result() if name in asked else lists.fetch("united_kingdom", box)
                 found = tuple([p for p in part if near_box(p, box)] for part in found)
                 jobs[name] = crew.submit(compare, evidence.rows_in(con, box), evidence.fetch_osm(con, box),
-                                         evidence.fetch_fsq(con, box) if fsq_on else None, found, today)
+                                         evidence.fetch_fsq(con, box) if fsq_on else None, found, today, CITIES[name][1] in lists.SLOW)
                 print(f"  read {name}", flush=True)
             except Exception as e:
                 print(f"{name}: left out ({type(e).__name__}: {str(e)[:120]})", file=sys.stderr)
@@ -66,7 +66,7 @@ def load(con, fsq_on: bool, today: dt.date, only: list[str] | None = None) -> di
     return out
 
 
-def compare(rows, osm, fsq, found, today) -> tuple[dict, str]:
+def compare(rows, osm, fsq, found, today, slow=False) -> tuple[dict, str]:
     evidence.attach(rows, osm, fsq)
     tidy.mark_doubles(rows)
     rows = [r for r in rows if not r["same_as"]]
@@ -74,12 +74,12 @@ def compare(rows, osm, fsq, found, today) -> tuple[dict, str]:
     hit = [is_open.find(r["n"], r["lat"], r["lng"]) for r in rows]
     c = {"x": score.signals(rows, today), "y": np.array([h is not None for h in hit], float), "key": [id(h) if h else None for h in hit],
          "gone": np.array([h is None and gone.find(r["n"], r["lat"], r["lng"]) is not None for r, h in zip(rows, hit)])}
-    c["fate"] = fate(rows, c["x"], osm, fsq, found, is_open, today)
+    c["fate"] = fate(rows, c["x"], osm, fsq, found, is_open, today, slow)
     return c, (f"{len(rows)} places, {int(c['y'].sum())} on the list, {int(c['gone'].sum())} listed as closed"
                + (gaps(rows, fsq, osm, is_open, today) if fsq else ""))
 
 
-def fate(rows, x, osm, fsq, found, is_open, today) -> dict:
+def fate(rows, x, osm, fsq, found, is_open, today, slow) -> dict:
     """Totals only: the verdicts after the list had its say, by what the list says; which entries nobody else has;
     and how often the list still has a place that Foursquare dated as closed (how slow the list is)."""
     base = [score.base(v) for v in x]
@@ -89,6 +89,23 @@ def fate(rows, x, osm, fsq, found, is_open, today) -> dict:
         kind = out[w[0] if w else "no word"]
         k = score.verdict(z + (w[1] if w else 0))
         kind[k] = kind.get(k, 0) + 1
+    last = [None if slow or not w or not w[3] else w[0] for w in words]
+    after = [score.settle(z + (w[1] if w else 0), v, k) for z, w, v, k in zip(base, words, x, last)]
+    out["open, settled"], out["closed, settled"] = {}, {}
+    for z, w in zip(after, words):
+        if w and w[0] in ("open", "closed"):
+            kind, k = out[w[0] + ", settled"], score.verdict(z)
+            kind[k] = kind.get(k, 0) + 1
+    # Restaurants Overture doesn't have: how many come in from Foursquare's file, before and after.
+    more = evidence.missing(rows, fsq or [], today)
+    evidence.attach(rows + more, osm, fsq)
+    every = rows + more
+    town = score.signals(every, today)
+    zs = [score.base(v) for v in town]
+    said = score.judge_list(every, zs, found, None)
+    added = [(z + (w[1] if w else 0), v, None if slow or not w or not w[3] else w[0]) for z, v, w in list(zip(zs, town, said))[len(rows):]]
+    out["added before, after"] = [sum(score.chance(z) >= score.ADD for z, _, _ in added),
+                                  sum(score.chance(score.settle(z, v, k, True)) >= score.ADD for z, v, k in added)]
     age = lambda r: evidence.years(r["fsq"]["date"], today)
     shut = [(r, w) for r, w in zip(rows, words) if r["fsq"] and r["fsq"]["state"] == "closed"]
     for name, lo, hi in (("closed <1 y ago", 0, 1), ("closed 1-3 y ago", 1, 3), ("closed >3 y ago", 3, 99)):

@@ -10,6 +10,10 @@ on:
         description: "report (measure today's weights) | fit (try new ones, change nothing)"
         required: false
         default: "report"
+      only:
+        description: "cities, with commas (all when empty)"
+        required: false
+        default: ""
 
 permissions: {}
 
@@ -22,6 +26,7 @@ jobs:
       id-token: write
     env:
       WHAT: ${{ inputs.what || 'report' }}
+      ONLY: ${{ inputs.only }}
       INGEST_FUNCTION_URL: https://rxleleuzebjcjnmbtwxt.supabase.co/functions/v1/ingest
       FSQ_TOKEN: ${{ secrets.FSQ_TOKEN }}
     steps:
@@ -32,4 +37,4 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
       - run: pip install -r requirements.txt numpy==2.2.1
-      - run: python calibrate.py "--$WHAT"
+      - run: python calibrate.py "--$WHAT" --only "$ONLY"

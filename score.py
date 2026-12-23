@@ -103,6 +103,10 @@ CUTS = {"closed": 0.04, "hidden": 0.15, "faded": 0.60}
 ADD = 0.75  # a restaurant that Overture doesn't have comes in from here
 
 
+# An official list that keeps up has the last word on a place it names exactly (`settle`): at least LISTED, at most SHUT.
+LISTED, LISTED_NEW, SHUT = 0.62, 1.10, -1.80  # 65%: active; 75%: enough to come in; 14%: hidden
+
+
 def verdict(z: float) -> str:
     """The server decides the same way (`refresh_listing`), after adding what people reported."""
     p = chance(z)
@@ -111,24 +115,36 @@ def verdict(z: float) -> str:
 
 # ---- Sources that only exist in some places ----------------------------------------------------
 
-def judge_list(rows: list[dict], z: list[float], found: tuple[list, list], note: str | None) -> list[tuple[str, float, str | None] | None]:
-    """An official list's word on each place: (open/closed/missing, what it adds to the score, why).
+def judge_list(rows: list[dict], z: list[float], found: tuple[list, list], note: str | None) -> list[tuple[str, float, str | None, bool] | None]:
+    """An official list's word on each place: (open/closed/missing, what it adds to the score, why, under exactly this name).
     How much depends on the share of surely open places around that the list has."""
     is_open, gone = points(found[0]), points(found[1])
-    has = [is_open.find(r["n"], r["lat"], r["lng"]) is not None for r in rows]
+    hits = [is_open.all(r["n"], r["lat"], r["lng"]) for r in rows]
+    has = [bool(h) for h in hits]
+    exact = lambda r, h: any(r["n"] in q["names"] for q in h)
     sure = [(r, h) for r, h, v in zip(rows, has, z) if v > 2.5]
     whole = Around([r for r, _ in sure], [h for _, h in sure], 0.3)
     out: list = []
-    for r, h in zip(rows, has):
+    for r, h in zip(rows, hits):
         part = whole.of(r)
         no = math.log((1 - part) / (1 - LISTED_BY_ACCIDENT))
         if h:
-            out.append(("open", math.log(max(part, 0.3) / LISTED_BY_ACCIDENT), None))
-        elif found[1] and gone.find(r["n"], r["lat"], r["lng"]):
-            out.append(("closed", no - 2.0, note))
+            out.append(("open", math.log(max(part, 0.3) / LISTED_BY_ACCIDENT), None, exact(r, h)))
+        elif found[1] and (shut := gone.all(r["n"], r["lat"], r["lng"])):
+            out.append(("closed", no - 2.0, note, exact(r, shut)))
         else:  # most known places around are on it, or it says nothing
-            out.append(("missing", no, None) if part > 0.4 else None)
+            out.append(("missing", no, None, False) if part > 0.4 else None)
     return out
+
+
+def settle(z: float, x: dict[str, float], word: str | None, added: bool = False, doubted: bool = False) -> float:
+    """The last word of official lists that keep up with closures. `word`: "open" or "closed", under exactly this name.
+    Not where something else says it closed: a list can have a place for months after its last day."""
+    if word == "open" and not (doubted or x["fsq_closed"] or x["fsq_doubted"] or x["replaced"]):
+        return max(z, LISTED_NEW if added else LISTED)
+    if word == "closed" and not x["osm_checked"]:  # where somebody went and saw it open, it stays in sight, faded
+        return min(z, SHUT)
+    return z
 
 
 # From checks.py: what these say is already a verdict. Fitted by hand on Oregon's licenses and the chains' lists.
