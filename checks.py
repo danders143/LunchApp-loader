@@ -129,7 +129,7 @@ class Near:
 
 # ---- Chains' own lists -----------------------------------------------------------------------
 
-ATP = "https://data.alltheplaces.xyz/runs/latest.json"
+ATP = "https://data.alltheplaces.xyz/runs/history.json"
 # How the name starts, after norm() -> AllThePlaces' file, without the country ("starbucks" is starbucks_us, starbucks_jp...).
 CHAINS = {
     "starbucks": "starbucks", "subway": "subway", "mcdonalds": "mcdonalds", "dominos": "dominos_pizza",
@@ -169,12 +169,23 @@ def _atp(url: str, timeout: int) -> dict:
         return json.load(r)
 
 
+def newest_run() -> dict:
+    """The newest run that is whole. In December 2026 the "latest" one had an empty list of its files."""
+    runs = sorted(_atp(ATP, 60), key=lambda r: r["run_id"], reverse=True)
+    for run in runs[:5]:
+        try:
+            files = {x["spider"] for x in _atp(run["stats_url"], 90)["results"] if x["features"]}
+        except (OSError, ValueError, KeyError):
+            continue
+        if len(files) > 1000:
+            return {"at": run["output_url"].rsplit("/", 1)[0] + "/output/", "files": files}
+    raise RuntimeError("no usable run of AllThePlaces")
+
+
 def chain_files(chain: str, countries: set[str]) -> list[str]:
     """Which of the newest run's files cover the chain in these countries."""
     if not _run:
-        run = _atp(ATP, 30)
-        _run["at"] = run["output_url"].rsplit("/", 1)[0] + "/output/"
-        _run["files"] = {x["spider"] for x in _atp(run["stats_url"], 90)["results"] if x["features"]}
+        _run.update(newest_run())
     out = []
     for f in _run["files"]:
         if f == chain:

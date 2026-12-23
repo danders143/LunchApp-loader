@@ -257,6 +257,19 @@ class Checks(unittest.TestCase):
         self.assertTrue(checks.starts(checks.norm("マクドナルド新宿店"), checks.norm("マクドナルド")))
         self.assertFalse(checks.starts(checks.norm("Subwayish"), "subway"))
 
+    def test_an_unfinished_chain_run_is_skipped(self):
+        runs = [{"run_id": d, "output_url": f"https://x/{d}/output.zip", "stats_url": d} for d in ("2026-12-05", "2026-12-19", "2026-12-12")]
+        whole = {"results": [{"spider": f"s{i}", "features": 1} for i in range(1200)]}
+
+        def get(url, timeout):
+            if url == checks.ATP:
+                return runs
+            if url == "2026-12-19":
+                raise ValueError("empty")
+            return whole
+        with mock.patch.object(checks, "_atp", get):
+            self.assertEqual(checks.newest_run()["at"], "https://x/2026-12-12/output/")
+
     def test_chain_files_by_country(self):
         with mock.patch.dict(checks._run, {"files": {"subway", "subway_jp", "subway_us", "burger_king_be_lu", "subway_surfers_us"}}, clear=True):
             self.assertEqual(set(checks.chain_files("subway", {"JP"})), {"subway", "subway_jp"})
