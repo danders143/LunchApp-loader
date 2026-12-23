@@ -2,6 +2,7 @@
 
   python calibrate.py --fit      fits new weights, tests them on countries left out, prints both (writes weights.json)
   python calibrate.py --report   measures today's weights and sends the numbers to the server (monthly)
+  python calibrate.py --lists    what becomes of the places an official list has, or says closed (writes nothing)
 
 Only totals are printed or sent, never places.
 """
@@ -73,8 +74,43 @@ def compare(rows, osm, fsq, found, today) -> tuple[dict, str]:
     hit = [is_open.find(r["n"], r["lat"], r["lng"]) for r in rows]
     c = {"x": score.signals(rows, today), "y": np.array([h is not None for h in hit], float), "key": [id(h) if h else None for h in hit],
          "gone": np.array([h is None and gone.find(r["n"], r["lat"], r["lng"]) is not None for r, h in zip(rows, hit)])}
+    c["fate"] = fate(rows, c["x"], osm, fsq, found, is_open, today)
     return c, (f"{len(rows)} places, {int(c['y'].sum())} on the list, {int(c['gone'].sum())} listed as closed"
                + (gaps(rows, fsq, osm, is_open, today) if fsq else ""))
+
+
+def fate(rows, x, osm, fsq, found, is_open, today) -> dict:
+    """Totals only: the verdicts after the list had its say, by what the list says; which entries nobody else has;
+    and how often the list still has a place that Foursquare dated as closed (how slow the list is)."""
+    base = [score.base(v) for v in x]
+    words = score.judge_list(rows, base, found, None)
+    out: dict = {"open": {}, "closed": {}, "missing": {}, "no word": {}}
+    for z, w in zip(base, words):
+        kind = out[w[0] if w else "no word"]
+        k = score.verdict(z + (w[1] if w else 0))
+        kind[k] = kind.get(k, 0) + 1
+    age = lambda r: evidence.years(r["fsq"]["date"], today)
+    shut = [(r, w) for r, w in zip(rows, words) if r["fsq"] and r["fsq"]["state"] == "closed"]
+    for name, lo, hi in (("closed <1 y ago", 0, 1), ("closed 1-3 y ago", 1, 3), ("closed >3 y ago", 3, 99)):
+        some = [w for r, w in shut if lo <= age(r) < hi]
+        out[name] = [len(some), sum(bool(w) and w[0] == "open" for w in some)]
+    # Both ways, exact names only: how much of the matching is luck.
+    exact = {n for e in is_open.grid.values() for q in e for n in q["names"]}
+    low = [r for r, z, w in zip(rows, base, words) if w and w[0] == "open" and score.chance(z) < 0.15]
+    out["on the list, under 15% without it"] = [len(low), sum(r["n"] in exact for r in low), sum(r["osm"] is not None for r in low),
+                                                sum(bool(r["fsq"]) and r["fsq"]["state"] == "live" for r in low), sum(bool(r["replaced"]) for r in low)]
+    ours, map_, four = evidence.points([(r["name"], r["lat"], r["lng"]) for r in rows]), evidence.Near(osm), evidence.Near([f for f in fsq or [] if not f["closed"]])
+    seen, gap = set(), []
+    for q in (q for e in is_open.grid.values() for q in e):
+        n, spot = q["names"][0], (q["names"][0], round(q["lat"], 3), round(q["lng"], 3))
+        if spot not in seen:
+            seen.add(spot)
+            if not ours.find(n, q["lat"], q["lng"], 250):
+                gap.append((n, q))
+    out["list entries"], out["we lack"] = len(seen), len(gap)
+    out["of those OpenStreetMap has"] = sum(map_.find(n, q["lat"], q["lng"], 200) is not None for n, q in gap)
+    out["of those Foursquare has"] = sum(four.find(n, q["lat"], q["lng"], 200) is not None for n, q in gap)
+    return out
 
 
 def gaps(rows, fsq, osm, is_open, today) -> str:
@@ -154,6 +190,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--fit", action="store_true")
     ap.add_argument("--report", action="store_true")
+    ap.add_argument("--lists", action="store_true")
     ap.add_argument("--only", default="")
     args = ap.parse_args()
     import ingest
@@ -168,6 +205,10 @@ def main() -> int:
     if token:
         evidence.open_fsq(con, token)
     data = load(con, bool(token), today, only)
+    if args.lists:
+        for k, c in data.items():
+            print(k, json.dumps(c["fate"]), flush=True)
+        return 0
     names = list(next(iter(data.values()))["x"][0])
     M = {k: np.array([[x[n] for n in names] for x in c["x"]]) for k, c in data.items()}
     if args.fit:
