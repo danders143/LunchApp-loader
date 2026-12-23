@@ -12,7 +12,7 @@ import re
 import unicodedata
 import urllib.parse
 
-from checks import Near, is_weak, norm, same_name
+from checks import GROCERY, Near, is_weak, norm, same_name
 
 # ---- Which places serve food ------------------------------------------------------------------
 
@@ -59,6 +59,18 @@ def misfiled(places: list[dict], listed: list) -> list[dict]:
             kind = next((k for k, words in KINDS if re.search(rf"\b({words})\b", p["name"], re.I)), "restaurant")
             out.append({**p, "category": kind, "basic_category": None})
     return out
+
+
+# Tills, pumps and counters that carry a grocery store's name or kind, and corner shops.
+NOT_GROCERY = re.compile(r"\b(fuel|gas|pharmacy|money|atm|bank|liquor|smoke|tobacco|vape|vitamins?|supplements?|convenience|min(?:i|it|ute)[ -]?mart|wines?|butane|brokerage|pantry|liquidators"
+                         r"|7-?eleven|floral|distribut\w*|wholesale|warehouse|headquarters|office|hoa|catering|delivery)\b", re.I)
+
+
+def groceries(places: list[dict], supermarkets: list) -> list[dict]:
+    """Grocery stores, all under one name. `supermarkets`: OpenStreetMap's, for the ones Overture has under something wider."""
+    near = Near(supermarkets)
+    return [{**p, "category": GROCERY, "basic_category": None} for p in places
+            if not NOT_GROCERY.search(p["name"]) and (p["what"] == "grocery" or near.has(norm(p["name"]), p["lat"], p["lng"]))]
 
 
 # ---- Names ------------------------------------------------------------------------------------
@@ -200,7 +212,7 @@ def is_double(a: dict, b: dict) -> bool:
 
 def rank(p: dict) -> tuple:
     """The entry that stays: a better source, then the surer and the more complete one."""
-    return (not is_weak(p), p["source"] != "AllThePlaces", p["category"] not in (None, "restaurant", "food_and_drink", "bar"),
+    return (not is_weak(p), p["category"] == GROCERY, p["source"] != "AllThePlaces", p["category"] not in (None, "restaurant", "food_and_drink", "bar"),
             bool(p["phone"]) + bool(p["website"]) + bool(unit(p["address"])), p["confidence"] or 0, p["id"])
 
 

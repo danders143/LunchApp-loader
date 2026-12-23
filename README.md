@@ -4,6 +4,8 @@ Loads places that serve food from [Overture Maps](https://overturemaps.org) into
 square at a time, on the 25th of every month, and works out how likely each one is still open.
 
 1. **The list** is Overture's. Doubles are merged, and places far from their own address are moved to it (`tidy.py`).
+   Grocery stores come along under one category, `grocery_store`; what Overture has under something wider only counts
+   when OpenStreetMap has it as a supermarket.
 2. **The evidence** (`evidence.py`), free and worldwide: which companies stand behind a place and how lately, whether it was
    in the release before, OpenStreetMap and when somebody last looked, Foursquare's closing
    dates and flags, and another restaurant at the same address.

@@ -15,6 +15,7 @@ import json
 import math
 import os
 
+from checks import GROCERY
 from evidence import OWN, norm, points, years
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "weights.json")) as _f:
@@ -30,6 +31,7 @@ def share(found: int, of: int, usual: float, weight: int = 12) -> float:
 
 def known(rows: list[dict]) -> list[dict]:
     """The places that are surely open before asking the source in question."""
+    rows = [r for r in rows if r["category"] != GROCERY]  # the sources and weights are about restaurants
     sure = [r for r in rows if r["prev"] and len(r["backers"]) >= 3 and "meta" in r["backers"]]
     return sure if len(sure) >= 20 else [r for r in rows if r["prev"] and len(r["backers"]) >= 2]
 
@@ -122,7 +124,7 @@ def judge_list(rows: list[dict], z: list[float], found: tuple[list, list], note:
     hits = [is_open.all(r["n"], r["lat"], r["lng"]) for r in rows]
     has = [bool(h) for h in hits]
     exact = lambda r, h: any(r["n"] in q["names"] for q in h)
-    sure = [(r, h) for r, h, v in zip(rows, has, z) if v > 2.5]
+    sure = [(r, h) for r, h, v in zip(rows, has, z) if v > 2.5 and r["category"] != GROCERY]
     whole = Around([r for r, _ in sure], [h for _, h in sure], 0.3)
     out: list = []
     for r, h in zip(rows, hits):
@@ -132,6 +134,8 @@ def judge_list(rows: list[dict], z: list[float], found: tuple[list, list], note:
             out.append(("open", math.log(max(part, 0.3) / LISTED_BY_ACCIDENT), None, exact(r, h)))
         elif found[1] and (shut := gone.all(r["n"], r["lat"], r["lng"])):
             out.append(("closed", no - 2.0, note, exact(r, shut)))
+        elif r["category"] == GROCERY:  # a list of restaurants needn't have it
+            out.append(None)
         else:  # most known places around are on it, or it says nothing
             out.append(("missing", no, None, False) if part > 0.4 else None)
     return out

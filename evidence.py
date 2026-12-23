@@ -46,6 +46,12 @@ COLUMNS = {
 FOOD = "(taxonomy.hierarchy[1] = 'food_and_drink' OR taxonomy.primary = 'pizza_delivery_service') AND coalesce(confidence, 0) >= 0.4"
 # Restaurants that Overture has under another trade ("Tomo Sushi" as a legal service): only with a food word.
 OTHER = f"NOT coalesce(({FOOD}), false) AND coalesce(confidence, 0) >= 0.6 AND regexp_matches(lower(names.primary), '{tidy.FOOD_WORDS}')"
+# Grocery stores, for lunch from the shelf or the deli counter. Overture has many of them under something wider (Trader
+# Joe's is a "specialty foods store" or just "shopping"): those only when OpenStreetMap has them as a supermarket.
+GROCERY = "list_contains(taxonomy.hierarchy, 'grocery_store') AND coalesce(confidence, 0) >= 0.6"
+MAYBE_GROCERY = """taxonomy.primary IN ('shopping', 'food_and_beverage_store', 'specialty_foods_store', 'health_food_store', 'market',
+  'supermarket', 'discount_store', 'department_store', 'superstore', 'warehouse_club_store', 'wholesale_grocer') AND coalesce(confidence, 0) >= 0.6"""
+WHAT = f"CASE WHEN {FOOD} THEN 'food' WHEN {GROCERY} THEN 'grocery' WHEN {MAYBE_GROCERY} THEN 'maybe grocery' ELSE 'other' END"
 OPEN = "coalesce(operating_status, 'open') = 'open' AND names.primary IS NOT NULL"
 
 
@@ -64,14 +70,14 @@ def read_places(con, release: str, before: str | None, boxes: list[tuple]) -> No
     """Tables `src` (this release's food places in the boxes), `backers` and `before`."""
     path = f"read_parquet('{BUCKET}/release/{{}}/theme=places/type=place/*', hive_partitioning = 1)"
     fields = ", ".join(f'{v} AS "{k}"' for k, v in COLUMNS.items())
-    select = f"SELECT {fields}, NOT coalesce({FOOD}, false) AS misfiled FROM {path.format(release)}"
+    select = f"SELECT {fields}, {WHAT} AS what, regexp_matches(lower(names.primary), '{tidy.FOOD_WORDS}') AS says_food FROM {path.format(release)}"
     con.execute(f"CREATE OR REPLACE TABLE src AS {select} LIMIT 0")
     con.execute("CREATE OR REPLACE TABLE before (id VARCHAR)")
     con.execute("CREATE OR REPLACE TABLE backers (id VARCHAR, provider VARCHAR, record VARCHAR, up VARCHAR)")
 
     def places(box: tuple) -> None:
         own = con.cursor()  # one connection, several readers
-        own.execute(f"INSERT INTO src {select} WHERE {within(box)} AND {OPEN} AND (({FOOD}) OR ({OTHER}))")
+        own.execute(f"INSERT INTO src {select} WHERE {within(box)} AND {OPEN} AND (({FOOD}) OR ({OTHER}) OR ({GROCERY}) OR ({MAYBE_GROCERY}))")
         if before:
             own.execute(f"INSERT INTO before SELECT id FROM {path.format(before)} WHERE {within(box, 0.02)} AND confidence >= 0.4")
 
@@ -95,16 +101,18 @@ def read_places(con, release: str, before: str | None, boxes: list[tuple]) -> No
         list(pool.map(read, PROVIDERS))
 
 
-def rows_in(con, box: tuple, misfiled: bool = False) -> list[dict]:
-    """The places in a box, each with `backers` ({provider: last update}), `fsq_id` and `prev`."""
+def rows_in(con, box: tuple, what: str = "food") -> list[dict]:
+    """The places in a box ("food", "misfiled" or "groceries"), each with `backers` ({provider: last update}), `fsq_id` and `prev`."""
     s, w, n, e = box
+    where = {"food": "s.what = 'food'", "misfiled": "s.what <> 'food' AND s.says_food",
+             "groceries": "s.what IN ('grocery', 'maybe grocery')"}[what]
     rows = dicts(con.execute(f"""
       SELECT s.*, b.id IS NOT NULL AS prev,
         k.up, k.fsq_id
       FROM src s LEFT JOIN before b USING (id)
       LEFT JOIN (SELECT id, list(provider || ' ' || coalesce(up, '')) AS up, max(record) FILTER (provider = 'foursquare') AS fsq_id
                  FROM backers GROUP BY id) k USING (id)
-      WHERE s.misfiled = {misfiled} AND s.lat >= ? AND s.lat < ? AND s.lng >= ? AND s.lng < ?""", [s, n, w, e]))
+      WHERE {where} AND s.lat >= ? AND s.lat < ? AND s.lng >= ? AND s.lng < ?""", [s, n, w, e]))
     for r in rows:
         up = dict(x.split(" ", 1) for x in r.pop("up") or [])
         own = OWN.get(r["source"])
@@ -112,7 +120,7 @@ def rows_in(con, box: tuple, misfiled: bool = False) -> list[dict]:
             up[own] = r["updated"] or ""
         r["backers"] = up
         r["name"] = tidy.real_name(r["name"], r["brand"], r["source"])
-    return rows if misfiled else [r for r in rows if tidy.serves_food(r["name"], r["category"])]
+    return rows if what != "food" else [r for r in rows if tidy.serves_food(r["name"], r["category"])]
 
 
 # ---- Finding the same restaurant elsewhere -----------------------------------------------------
@@ -154,10 +162,10 @@ def points(found) -> Near:
 
 def fetch_osm(con, box: tuple) -> list[dict]:
     rows = dicts(con.execute(f"""
-      SELECT name[1] AS name, alt_name, brand, names, check_date, check_dates, CAST(timestamp AS VARCHAR) AS ts,
+      SELECT name[1] AS name, shop, alt_name, brand, names, check_date, check_dates, CAST(timestamp AS VARCHAR) AS ts,
              (bbox.xmin + bbox.xmax) / 2 AS lng, (bbox.ymin + bbox.ymax) / 2 AS lat
       FROM read_parquet('{OSM_FILE}') WHERE {within(box, 0.003)} AND name IS NOT NULL
-        AND (amenity IN ('{checks.EATS.replace("|", "','")}') OR shop IN ('{checks.SHOPS.replace("|", "','")}'))"""))
+        AND (amenity IN ('{checks.EATS.replace("|", "','")}') OR shop IN ('{f"{checks.SHOPS}|{checks.GROCERS}".replace("|", "','")}'))"""))
     for r in rows:
         said = {r["name"], r["brand"], *(r.pop("alt_name") or []), *(z for v in (r.pop("names") or {}).values() for z in v or [])}
         r["names"] = [n for x in said if x and (n := norm(x))]
@@ -175,7 +183,7 @@ def fetch_osm_gone(box: tuple) -> list[tuple]:
     if _silent >= 2:
         return []
     s, w, n, e = box
-    q = f"""[out:json][timeout:25];nwr({s},{w},{n},{e})[~"^({checks.GONE}):(amenity|shop)$"~"{checks.EATS}|{checks.SHOPS}"];out tags center;"""
+    q = f"""[out:json][timeout:25];nwr({s},{w},{n},{e})[~"^({checks.GONE}):(amenity|shop)$"~"{checks.EATS}|{checks.SHOPS}|{checks.SUPERMARKETS}"];out tags center;"""
     for url in checks.OVERPASS:
         try:
             req = urllib.request.Request(url, data=urllib.parse.urlencode({"data": q}).encode(), headers=checks.UA)
@@ -236,7 +244,7 @@ def missing(rows: list[dict], fsq: list[dict], today: dt.date) -> list[dict]:
         taken.add(spot)
         out.append({"id": f"fsq-{f['id']}", "name": tidy.real_name(f["name"], None, "Foursquare"), "category": kind, "basic_category": None,
                     "confidence": 0.77, "brand": None, "source": "Foursquare", "record": f["id"], "updated": f["refreshed"], "status": None,
-                    "misfiled": False, "prev": False, "fsq_id": f["id"], "backers": {"foursquare": f["refreshed"] or ""}, "added": True,
+                    "what": "food", "prev": False, "fsq_id": f["id"], "backers": {"foursquare": f["refreshed"] or ""}, "added": True,
                     **{k: f[k] for k in ("address", "locality", "region", "postcode", "country", "phone", "website", "lat", "lng")}})
     return out
 
@@ -271,7 +279,9 @@ def attach(rows: list[dict], osm: list[dict], fsq: list[dict] | None, gone: list
     for r in rows:
         r["replaced"] = len(r["backers"]) < 3 and any(
             q is not r and q["_u"] == r["_u"] and q["prev"] and (len(q["backers"]) >= 3 or len(q["backers"]) == 2 and q["osm"])
-            and not checks.same_name(q["n"], r["n"]) for q in at.get(r["_k"], ()))
+            and not checks.same_name(q["n"], r["n"])
+            and (q["category"] == checks.GROCERY) == (r["category"] == checks.GROCERY)  # a coffee bar inside a supermarket
+            for q in at.get(r["_k"], ()))
 
 
 def years(date: str | None, today: dt.date) -> float:

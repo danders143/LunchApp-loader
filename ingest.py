@@ -158,6 +158,7 @@ def clean(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], rows:
 
 # Central Tokyo has 114,000 food places in one square, and the free database holds about 700,000 in all.
 MOST = 10000
+GROCERS, MARKETS = checks.GROCERS.split("|"), checks.SUPERMARKETS.split("|")
 
 
 def leave_out(rows: list[dict]) -> list[dict]:
@@ -204,7 +205,7 @@ def weigh(rows: list[dict], area: tuple, licenses: list[dict] | None, today: dt.
 
     add("chain", optional("chain", lambda: checks.check_chains(rows)))
     if licenses and any((r["region"] or "").endswith("OR") for r in rows):
-        add("olcc", optional("olcc", lambda: checks.check_olcc(rows, licenses)))
+        add("olcc", optional("olcc", lambda: checks.check_olcc([r for r in rows if r["category"] != checks.GROCERY], licenses)))
     add("osm_gone", [{"id": r["id"], "result": "closed", "note": "OpenStreetMap lists it as closed."} for r in rows if r["osm_gone"]])
     for name, (where, _, _, note) in lists.LISTS.items():
         if lists.overlaps(area, where) and (found := optional(name, lambda: lists.fetch(name, area))):
@@ -280,11 +281,15 @@ def main() -> int:
             rows = [r for r in evidence.rows_in(con, area) if mine(r)]
             osm = evidence.fetch_osm(con, area)
             fsq = optional("Foursquare", lambda: evidence.fetch_fsq(con, area)) if fsq_on else None
-            listed = [(x, o["lat"], o["lng"]) for o in osm for x in o["names"]]
-            rows += tidy.misfiled([r for r in evidence.rows_in(con, area, misfiled=True) if mine(r)], listed)
+            listed = [(x, o["lat"], o["lng"]) for o in osm if o["shop"] not in GROCERS for x in o["names"]]
+            markets = [(x, o["lat"], o["lng"]) for o in osm if o["shop"] in MARKETS for x in o["names"]]
+            rows += tidy.misfiled([r for r in evidence.rows_in(con, area, "misfiled") if mine(r)], listed)
+            have = {r["id"] for r in rows}
+            grocers = tidy.groceries([r for r in evidence.rows_in(con, area, "groceries") if mine(r) and r["id"] not in have], markets)
+            rows += grocers
             if fsq:
                 rows += [r for r in evidence.missing(rows, fsq, today) if mine(r)]
-            clean(con, release, group, rows, listed)
+            clean(con, release, group, rows, listed + markets)
             evidence.attach(rows, osm, fsq, waiting.result())
             for r in rows:
                 r["weak"] = checks.is_weak(r)
@@ -297,6 +302,8 @@ def main() -> int:
                 if r["same_as"] not in kept:
                     r["same_as"] = None
             rows = leave_out(rows)
+            shops = collections.Counter(score.verdict(r["score"]) for r in rows if r["category"] == checks.GROCERY and not r["same_as"])
+            print(f"  grocery stores: {dict(shops)}")
             print(f"  {sum(bool(r.get('added')) for r in rows)} of {new} restaurants added that only Foursquare's file has")
             tally = collections.Counter(score.verdict(r["score"]) for r in rows if not r["same_as"])
             seen += tally

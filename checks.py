@@ -26,6 +26,9 @@ UA = {"User-Agent": "LunchApp-closure-check/1.0"}
 OVERPASS = ["https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter"]
 EATS = "restaurant|cafe|fast_food|pub|bar|biergarten|ice_cream|food_court"
 SHOPS = "bakery|deli|coffee|tea|pastry|confectionery"
+GROCERY = "grocery_store"  # what the app calls every one of them, so one tap filters them all
+SUPERMARKETS = "supermarket|grocery"
+GROCERS = f"{SUPERMARKETS}|greengrocer|convenience|health_food|frozen_food|wholesale"  # what volunteers call a grocery store
 GONE = "disused|abandoned|was|closed|demolished|razed|removed"
 # Who lists a place decides how sure we are. Against Oregon's liquor licenses, 20-57% of what only these
 # list had closed, and 4% of what Meta lists (measured Dec 2026).

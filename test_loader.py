@@ -276,5 +276,26 @@ class Checks(unittest.TestCase):
             self.assertEqual(checks.chain_files("burger_king", {"LU"}), ["burger_king_be_lu"])
 
 
+class Groceries(unittest.TestCase):
+    def test_which_ones(self):
+        def shop(name, what, category): return place(name, name, what=what, category=category)
+        got = tidy.groceries([shop("Trader Joe's", "maybe grocery", "specialty_foods_store"), shop("Olive Oils & Vinegars", "maybe grocery", "specialty_foods_store"),
+                              shop("Corner Foods", "grocery", "grocery_store"), shop("Safeway Pharmacy", "grocery", "grocery_store"),
+                              shop("365 Convenience Store", "grocery", "grocery_store")], [("trader joes", 45.8155, -122.6835)])
+        self.assertEqual([(r["name"], r["category"]) for r in got], [("Trader Joe's", checks.GROCERY), ("Corner Foods", checks.GROCERY)])
+
+    def test_they_leave_restaurants_alone(self):
+        cafe = seen("a", "Coffee Bar", backers=("meta",), category="coffee_shop")
+        market = seen("b", "Safeway", backers=("meta", "foursquare", "microsoft"), category=checks.GROCERY)
+        evidence.attach([cafe, market], [], None)
+        self.assertFalse(cafe["replaced"], "inside the supermarket, not instead of it")
+        self.assertNotIn(market, score.known([market] * 30))
+        # A list of restaurants says nothing about a grocery store it lacks.
+        sure = [seen(str(i), f"Grill {i}", lat=45.8 + i / 1000) for i in range(40)]
+        evidence.attach(sure, [], None)
+        words = score.judge_list(sure + [market], [3.0] * 41, ([(f"Grill {i}", 45.8 + i / 1000, -122.6835) for i in range(40)], []), None)
+        self.assertEqual((words[0][0], words[-1]), ("open", None))
+
+
 if __name__ == "__main__":
     unittest.main()
