@@ -11,7 +11,7 @@ square at a time, on the 25th of every month, and works out how likely each one 
    complete it is around there. Where a government publishes who serves food (`lists.py`), that list has its say too.
 4. **The verdict** is made on the server, after adding what people reported: shown, faded, hidden, or removed.
 
-`calibrate.py` fits the weights to official lists of 20 cities in 8 countries, always tests them on countries they weren't
+`calibrate.py` fits the weights to official lists of 20 cities in 7 countries, always tests them on countries they weren't
 fitted on, and measures every month how good the list is (`.github/workflows/calibrate.yml`). New weights are never
 taken over by themselves.
 

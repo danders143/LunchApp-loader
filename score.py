@@ -1,7 +1,7 @@
 """How likely is it that a place is still there? One number from all the evidence, everywhere by the same rule.
 
 Each signal adds or takes away (log odds). The weights in weights.json are not opinions: calibrate.py fits them so that
-the score agrees with official lists of 18 cities in 7 countries, and tests them on countries they weren't fitted on.
+the score agrees with official lists of 20 cities in 7 countries, and tests them on countries they weren't fitted on.
 
 A source that lacks a place counts by how complete it is around there: `known` (surely open places) are looked up
 first, and only if it has nearly all of those does missing from it mean much. So a thin map of a town takes
