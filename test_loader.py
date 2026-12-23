@@ -141,6 +141,15 @@ class Score(unittest.TestCase):
                 ingest.weigh(rows, (45.81, -122.69, 45.82, -122.68), None, TODAY)
             self.assertEqual(score.verdict(rows[0]["score"]), want)
 
+    def test_a_current_oregon_license_settles_it(self):
+        for result, want in (("open", "ok"), ("lapsed", "closed")):
+            rows = [seen("a", "Lone Diner", ("foursquare",), source="Foursquare", region="US-OR", prev=False)]
+            evidence.attach(rows, [], None)
+            with mock.patch.multiple(checks, check_chains=lambda r: [], check_olcc=lambda r, l: [{"id": "a", "result": result, "note": None}]), \
+                    mock.patch.object(score, "base", lambda x: -3.0), mock.patch("builtins.print"):
+                ingest.weigh(rows, (44.0, -123.1, 44.1, -123.0), [{}], TODAY)
+            self.assertEqual(score.verdict(rows[0]["score"]), want)
+
     def test_a_list_ends_at_its_border(self):
         a = [seen(f"a{i}", f"Known Place {chr(65 + i)}{chr(97 + i)}x", lat=45 + i / 1000) for i in range(26)]
         b = [seen(f"b{i}", f"Other Spot {chr(65 + i)}{chr(97 + i)}q", lat=46 + i / 1000) for i in range(26)]

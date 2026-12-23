@@ -196,6 +196,9 @@ def weigh(rows: list[dict], area: tuple, licenses: list[dict] | None, today: dt.
             if f := by.get(r["id"]):
                 r["score"] += score.SAYS.get((source, f["result"]), 0.0)
                 r["doubted"] |= f["result"] != "open"
+                # A license of this year, for this name at this address. One that ran out may only mean no more alcohol.
+                if source == "olcc" and f["result"] == "open":
+                    r["official"] = "open"
                 if f["result"] != "open" and f["note"]:
                     r["said"].append(f["note"])
 
