@@ -141,7 +141,7 @@ def measure(c: dict, s: np.ndarray, cuts=CUTS) -> dict:
             "hides": {q: round(float((s < q).mean()), 3) for q in cuts}, "loses": {q: round(float((top < q).mean()), 3) for q in cuts},
             "shown_listed": round(float(c["y"][s >= 0.6].mean()), 3), "all_listed": round(float(c["y"].mean()), 3),
             "closed_hidden": {q: round(float((s[c["gone"]] < q).mean()), 3) for q in cuts} if c["gone"].sum() > 30 else None,
-            "faded": round(float(((s >= 0.1) & (s < 0.6)).mean()), 3)}
+            "faded": round(float(((s >= score.CUTS["hidden"]) & (s < score.CUTS["faded"])).mean()), 3)}
 
 
 def show(name: str, m: dict) -> None:

@@ -97,9 +97,9 @@ def chance(z: float) -> float:
 
 
 # The chance below which a place is removed, hidden, and shown faded. In the cities of calibrate.py, hiding under 10%
-# takes away 28% of all entries and 3% of the open places (Dec 2026); under 20% it would be 46% and 9%.
+# takes away 28% of all entries and 3% of the open places (Dec 2026); under 20% it would be 46% and 9%. 15% since Dec 22 2026.
 # The server has its own copy: private.listing_cuts.
-CUTS = {"closed": 0.04, "hidden": 0.10, "faded": 0.60}
+CUTS = {"closed": 0.04, "hidden": 0.15, "faded": 0.60}
 ADD = 0.75  # a restaurant that Overture doesn't have comes in from here
 
 
