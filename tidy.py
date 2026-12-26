@@ -12,7 +12,7 @@ import re
 import unicodedata
 import urllib.parse
 
-from checks import GROCERY, Near, is_weak, norm, same_name
+from checks import CORNER, GAS, GROCERY, Near, is_weak, norm, same_name
 
 # ---- Which places serve food ------------------------------------------------------------------
 
@@ -20,7 +20,8 @@ from checks import GROCERY, Near, is_weak, norm, same_name
 # are all loaded and the app's food types tell them apart. These only count if the name says food:
 NEEDS_FOOD_NAME = {"winery", "wine_tasting_room", "distillery", "cidery", "hookah_bar", "cigar_bar", "airport_lounge"}
 FOOD_WORDS = (r"\b(restaurants?|restaurante|ristorante|bistro|grill|kitchen|eatery|diner|caf[eé]|pizza|pizzeria|taqueria|tacos?"
-              r"|cantina|trattoria|steakhouse|bbq|barbecue|sushi|teriyaki|ramen|noodles?|pho|deli|burgers?|bakery|pub|tavern)\b")
+              r"|cantina|trattoria|steakhouse|bbq|barbecue|sushi|teriyaki|ramen|noodles?|pho|deli(?:catessen)?|burgers?|bakery|pub|tavern"
+              r"|sandwich(?:es)?)\b")
 FOOD_NAME = re.compile(FOOD_WORDS, re.I)
 NOT_FOOD_NAME = re.compile(
     r"\b(equipment|supply|supplies|cabinets?|remodel\w*|designs?|catering|cater\w*|insurance|foundation|wholesale"
@@ -36,7 +37,7 @@ def serves_food(name: str, category: str | None) -> bool:
 
 
 KINDS = [("coffee_shop", r"coffee|espresso|roasters"), ("pizza_restaurant", r"pizza|pizzeria"), ("bakery", r"bakery|donuts?"),
-         ("sushi_restaurant", r"sushi"), ("mexican_restaurant", r"tacos?|taqueria|cantina|mexican"), ("deli", r"deli"),
+         ("sushi_restaurant", r"sushi"), ("mexican_restaurant", r"tacos?|taqueria|cantina|mexican"), ("delicatessen", r"deli(?:catessen)?"), ("sandwich_shop", r"sandwich(?:es)?"),
          ("burger_restaurant", r"burgers?"), ("cafe", r"caf[eé]"), ("pub", r"pub|tavern|brew\w*|tap ?house"),
          ("noodle_shop", r"ramen|noodles?|pho"), ("barbecue_restaurant", r"bbq|barbecue")]
 
@@ -51,13 +52,23 @@ def kind(name: str, labels: str, known: set) -> str:
     return next((k for k, words in KINDS if re.search(rf"\b({words})\b", name, re.I)), "restaurant")
 
 
+# Shops whose name says they also make food are places to eat ("Woodland Corner Store and Deli" is a convenience store in Overture).
+SHOPS_WITH_FOOD = {"convenience_store", "gas_station", "fueling_station", "truck_gas_station", "grocery_store", "market", "supermarket",
+                   "food_and_beverage_store", "specialty_foods_store", "health_food_store", "butcher_shop", "liquor_store"}
+
+
+def called(name: str) -> str:
+    """The kind of food place a name speaks of."""
+    return next((k for k, words in KINDS if re.search(rf"\b({words})\b", name, re.I)), "restaurant")
+
+
 def misfiled(places: list[dict], listed: list) -> list[dict]:
-    """Restaurants under another trade: the name says food, and a list of restaurants has it at that spot."""
+    """Places to eat under another trade: the name says food, and it is a shop, or a list of restaurants has it at that spot."""
     near, out = Near(listed), []
     for p in places:
-        if FOOD_NAME.search(p["name"]) and not NOT_FOOD_NAME.search(p["name"]) and near.has(norm(p["name"]), p["lat"], p["lng"]):
-            kind = next((k for k, words in KINDS if re.search(rf"\b({words})\b", p["name"], re.I)), "restaurant")
-            out.append({**p, "category": kind, "basic_category": None})
+        if FOOD_NAME.search(p["name"]) and not NOT_FOOD_NAME.search(p["name"]) and (
+                p["category"] in SHOPS_WITH_FOOD or near.has(norm(p["name"]), p["lat"], p["lng"])):
+            out.append({**p, "category": called(p["name"]), "basic_category": None})
     return out
 
 
@@ -71,6 +82,32 @@ def groceries(places: list[dict], supermarkets: list) -> list[dict]:
     near = Near(supermarkets)
     return [{**p, "category": GROCERY, "basic_category": None} for p in places
             if not NOT_GROCERY.search(p["name"]) and (p["what"] == "grocery" or near.has(norm(p["name"]), p["lat"], p["lng"]))]
+
+
+# Drugstores, dollar stores, tills and tanks that Overture has as a convenience store or gas station.
+NOT_STOP = re.compile(r"\b(pharmacy|drugs?(?:tore)?|walgreens|rite ?aid|cvs|dollar|atm|bitcoin|coinme|money|bank|smoke|tobacco|vape|cigar\w*|cannabis|liquor|paddle"
+                      r"|propane|heating|lubricants?|distribut\w*|wholesale|headquarters|corporate|office|repair|towing|tires?|car ?wash|laundr\w*|storage"
+                      r"|vending|redbox|charg\w+|parking|marina|airport|aviation|construction|equipment)\b", re.I)
+
+
+def stops(places: list[dict]) -> list[dict]:
+    """Gas stations and convenience stores. The pumps and the shop behind them are one stop: the better known one stays."""
+    out: list[dict] = []
+    grid = collections.defaultdict(list)
+    for p in sorted(places, key=lambda p: (-len(p["backers"]), -(p["confidence"] or 0), p["id"])):
+        if NOT_STOP.search(p["name"]):
+            continue
+        p = {**p, "category": CORNER if p["category"] == CORNER else GAS, "basic_category": None}
+        a, b, k = int(p["lat"] * 1000), int(p["lng"] * 700), address_key(p["address"], p["postcode"])
+        same = next((q for i in (-1, 0, 1) for j in (-1, 0, 1) for q in grid[(a + i, b + j)]
+                     if (m := meters((p["lat"], p["lng"]), (q["lat"], q["lng"]))) < 40
+                     or m < 120 and k and k == address_key(q["address"], q["postcode"])), None)
+        if same is None:
+            grid[(a, b)].append(p)
+            out.append(p)
+        elif p["category"] == GAS:
+            same["category"] = GAS
+    return out
 
 
 # ---- Names ------------------------------------------------------------------------------------

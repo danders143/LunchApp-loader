@@ -51,7 +51,9 @@ OTHER = f"NOT coalesce(({FOOD}), false) AND coalesce(confidence, 0) >= 0.6 AND r
 GROCERY = "list_contains(taxonomy.hierarchy, 'grocery_store') AND coalesce(confidence, 0) >= 0.6"
 MAYBE_GROCERY = """taxonomy.primary IN ('shopping', 'food_and_beverage_store', 'specialty_foods_store', 'health_food_store', 'market',
   'supermarket', 'discount_store', 'department_store', 'superstore', 'warehouse_club_store', 'wholesale_grocer') AND coalesce(confidence, 0) >= 0.6"""
-WHAT = f"CASE WHEN {FOOD} THEN 'food' WHEN {GROCERY} THEN 'grocery' WHEN {MAYBE_GROCERY} THEN 'maybe grocery' ELSE 'other' END"
+STOP = "taxonomy.primary IN ('gas_station', 'fueling_station', 'truck_gas_station', 'convenience_store') AND coalesce(confidence, 0) >= 0.6"
+WHAT = (f"CASE WHEN {FOOD} THEN 'food' WHEN {GROCERY} THEN 'grocery' WHEN {STOP} THEN 'stop' WHEN {MAYBE_GROCERY} THEN 'maybe grocery' "
+        "ELSE 'other' END")
 OPEN = "coalesce(operating_status, 'open') = 'open' AND names.primary IS NOT NULL"
 
 
@@ -66,8 +68,11 @@ def dicts(cur) -> list[dict]:
     return [dict(zip(cols, row)) for row in cur.fetchall()]
 
 
-def read_places(con, release: str, before: str | None, boxes: list[tuple]) -> None:
-    """Tables `src` (this release's food places in the boxes), `backers` and `before`."""
+AROUND = 0.25  # also read this far around the boxes: a place can sit miles from its own address (ingest.relocate)
+
+
+def read_places(con, release: str, before: str | None, boxes: list[tuple], wanted: list[str] = ()) -> None:
+    """Tables `src` (this release's food places in the boxes, and the `wanted` ones whatever they are), `backers` and `before`."""
     path = f"read_parquet('{BUCKET}/release/{{}}/theme=places/type=place/*', hive_partitioning = 1)"
     fields = ", ".join(f'{v} AS "{k}"' for k, v in COLUMNS.items())
     select = f"SELECT {fields}, {WHAT} AS what, regexp_matches(lower(names.primary), '{tidy.FOOD_WORDS}') AS says_food FROM {path.format(release)}"
@@ -75,11 +80,14 @@ def read_places(con, release: str, before: str | None, boxes: list[tuple]) -> No
     con.execute("CREATE OR REPLACE TABLE before (id VARCHAR)")
     con.execute("CREATE OR REPLACE TABLE backers (id VARCHAR, provider VARCHAR, record VARCHAR, up VARCHAR)")
 
+    asked = ", ".join("'" + i.replace("'", "") + "'" for i in wanted) or "''"
+
     def places(box: tuple) -> None:
         own = con.cursor()  # one connection, several readers
-        own.execute(f"INSERT INTO src {select} WHERE {within(box)} AND {OPEN} AND (({FOOD}) OR ({OTHER}) OR ({GROCERY}) OR ({MAYBE_GROCERY}))")
+        own.execute(f"INSERT INTO src {select} WHERE {within(box, AROUND)} AND {OPEN} "
+                    f"AND (({FOOD}) OR ({OTHER}) OR ({GROCERY}) OR ({MAYBE_GROCERY}) OR ({STOP}) OR id IN ({asked}))")
         if before:
-            own.execute(f"INSERT INTO before SELECT id FROM {path.format(before)} WHERE {within(box, 0.02)} AND confidence >= 0.4")
+            own.execute(f"INSERT INTO before SELECT id FROM {path.format(before)} WHERE {within(box, AROUND)} AND confidence >= 0.4")
 
     started = time.time()
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
@@ -102,10 +110,10 @@ def read_places(con, release: str, before: str | None, boxes: list[tuple]) -> No
 
 
 def rows_in(con, box: tuple, what: str = "food") -> list[dict]:
-    """The places in a box ("food", "misfiled" or "groceries"), each with `backers` ({provider: last update}), `fsq_id` and `prev`."""
+    """The places in a box ("food", "misfiled", "groceries", "stops" or "all"), each with `backers` ({provider: last update}), `fsq_id` and `prev`."""
     s, w, n, e = box
     where = {"food": "s.what = 'food'", "misfiled": "s.what <> 'food' AND s.says_food",
-             "groceries": "s.what IN ('grocery', 'maybe grocery')"}[what]
+             "groceries": "s.what IN ('grocery', 'maybe grocery')", "stops": "s.what = 'stop'", "all": "true"}[what]
     rows = dicts(con.execute(f"""
       SELECT s.*, b.id IS NOT NULL AS prev,
         k.up, k.fsq_id
@@ -280,7 +288,7 @@ def attach(rows: list[dict], osm: list[dict], fsq: list[dict] | None, gone: list
         r["replaced"] = len(r["backers"]) < 3 and any(
             q is not r and q["_u"] == r["_u"] and q["prev"] and (len(q["backers"]) >= 3 or len(q["backers"]) == 2 and q["osm"])
             and not checks.same_name(q["n"], r["n"])
-            and (q["category"] == checks.GROCERY) == (r["category"] == checks.GROCERY)  # a coffee bar inside a supermarket
+            and (q["category"] in checks.APART) == (r["category"] in checks.APART)  # a coffee bar inside a supermarket
             for q in at.get(r["_k"], ()))
 
 

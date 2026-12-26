@@ -7,6 +7,7 @@ import checks
 import evidence
 import ingest
 import lists
+import lookup
 import score
 import tidy
 
@@ -295,6 +296,66 @@ class Groceries(unittest.TestCase):
         evidence.attach(sure, [], None)
         words = score.judge_list(sure + [market], [3.0] * 41, ([(f"Grill {i}", 45.8 + i / 1000, -122.6835) for i in range(40)], []), None)
         self.assertEqual((words[0][0], words[-1]), ("open", None))
+
+
+class Stops(unittest.TestCase):
+    def test_shops_that_make_food_are_places_to_eat(self):
+        rows = [place("a", "Woodland Corner Store and Deli", category="convenience_store"), place("b", "Plaid Pantry", category="convenience_store"),
+                place("c", "Kitchen Concepts NW", category="contractor"), place("d", "Hoffman Market", category="grocery_store")]
+        self.assertEqual([(r["id"], r["category"]) for r in tidy.misfiled(rows, [])], [("a", "delicatessen")])
+
+    def test_the_pumps_and_their_shop_are_one_stop(self):
+        rows = [seen("shop", "ExtraMile", ("meta",), category="convenience_store"), seen("pumps", "Chevron", ("meta", "microsoft"), category="fueling_station"),
+                seen("other", "7-Eleven", category="convenience_store", lat=45.82, address="1 Elm St"), seen("drugs", "Rite Aid", category="convenience_store", lat=45.83),
+                seen("far", "Shell", category="gas_station", lat=45.8163)]  # 90 m away under the same address
+        got = tidy.stops(rows)
+        self.assertEqual(sorted((r["name"], r["category"]) for r in got), [("7-Eleven", checks.CORNER), ("Chevron", checks.GAS)])
+
+    def test_a_list_of_restaurants_says_nothing_about_a_gas_station(self):
+        gas = seen("g", "Shell", category=checks.GAS)
+        evidence.attach([gas], [], None)
+        self.assertEqual(score.judge_list([gas], [0.0], ([("Pho Van", 45.8155, -122.6835)], []), None), [None])
+
+
+class Lookup(unittest.TestCase):
+    ASK = {"id": "1", "name": "El Patron", "address": None, "lat": 45.905, "lng": -122.745}
+
+    def found(self, id, name, **more):
+        return {"id": id, "name": name, "top": "food_and_drink", "category": "restaurant", "confidence": 0.8, "address": None, "lat": 45.9, "lng": -122.74, **more}
+
+    def test_the_one_that_was_meant(self):
+        far = self.found("far", "Tacos El Patron", address="17300 SW Baseline Rd", lat=45.51)
+        here = self.found("here", "El Patron Mexican Food", address="620 Goerig St", lat=46.13)  # in the wrong place
+        near = self.found("near", "El Patron Mexican Food", address="9 Main St")
+        self.assertEqual(lookup.best(self.ASK, [far, near])["id"], "near")
+        self.assertEqual(lookup.best({**self.ASK, "address": "620 Goerig Street"}, [far, near, here])["id"], "here")
+        self.assertIsNone(lookup.best(self.ASK, [self.found("x", "La Casa"), self.found("y", "El Patron Tires", top="services", category="tire_shop")]))
+        self.assertIsNone(lookup.best({**self.ASK, "name": "Joe"}, [self.found("j", "Trader Joe's"), self.found("k", "Joe Smith Law", top="services")]))
+
+    def test_what_people_asked_for_comes_along(self):
+        here, everything = seen("a", "Taco House"), [seen("b", "Corner Store", category="hardware_store", confidence=0.3)]
+        rows = [here]
+        got = lookup.wanted_rows([{"id": "a", "name": "Taco House", "lat": 45.8, "lng": -122.6, "category": None},
+                                  {"id": "b", "name": "Corner Store", "lat": 45.8, "lng": -122.6, "category": "restaurant"},
+                                  {"id": "usr-1", "name": "Pop's Deli", "lat": 45.8, "lng": -122.6, "category": "delicatessen", "address": "1 Elm St", "postcode": "98642"},
+                                  {"id": "usr-2", "name": "Elsewhere", "lat": 10, "lng": 10, "category": "cafe"}], rows, everything, lambda r: r["lat"] > 40)
+        self.assertTrue(here["asked"])
+        self.assertEqual([(r["id"], r["category"]) for r in got], [("b", "restaurant"), ("usr-1", "delicatessen")])
+        # OpenStreetMap has it and somebody missed it: that shows without a doubt.
+        evidence.attach(got, [mapped("Pop's Deli", lat=45.8, lng=-122.6)], None)
+        plain = score.base(score.signals(got, TODAY)[1])
+        self.assertEqual(score.verdict(plain + score.ASKED), "ok")
+        self.assertTrue(all(k in got[1] for k in ("id", "name", "phone", "website", "brand", "source", "prev", "confidence")))
+
+    def test_a_place_goes_back_to_its_own_address(self):
+        lost, right = place("lost", "El Patron", "620 Goerig St", lat=46.13, lng=-122.93), place("right", "Cafe", "1 Elm St", lat=45.9, lng=-122.7)
+        on_map = place("on map", "Moved Grill", "2 Elm St", lat=46.1, lng=-122.9)
+        at = {tidy.address_key(r["address"], r["postcode"]): (45.902, -122.745) for r in (lost, on_map)} | {tidy.address_key("1 Elm St", "98642"): (45.9, -122.7)}
+        con = mock.Mock()
+        with mock.patch.multiple(evidence, rows_in=lambda *a: [lost, right, on_map], fetch_osm=lambda *a: [mapped("Moved Grill", 46.1, -122.9)]), \
+                mock.patch.object(ingest, "address_points", lambda *a: at):
+            self.assertEqual(ingest.relocate(con, "r", (45.75, -123, 46, -122.5)), 1)
+        self.assertEqual(con.executemany.call_args[0][1], [(45.902, -122.745, "lost")])
 
 
 if __name__ == "__main__":

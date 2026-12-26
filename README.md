@@ -5,7 +5,10 @@ square at a time, on the 25th of every month, and works out how likely each one 
 
 1. **The list** is Overture's. Doubles are merged, and places far from their own address are moved to it (`tidy.py`).
    Grocery stores come along under one category, `grocery_store`; what Overture has under something wider only counts
-   when OpenStreetMap has it as a supermarket.
+   when OpenStreetMap has it as a supermarket. Shops whose name says they make food ("Corner Store and Deli") count as
+   places to eat. Gas stations and convenience stores come along as `gas_station` and `convenience_store`; the app only shows
+   them to people who turn them on. Places that sit miles from their own address are put back first.
+   What somebody reports as missing is looked up in the same sources (`lookup.py`) and taken along from then on.
 2. **The evidence** (`evidence.py`), free and worldwide: which companies stand behind a place and how lately, whether it was
    in the release before, OpenStreetMap and when somebody last looked, Foursquare's closing
    dates and flags, and another restaurant at the same address.

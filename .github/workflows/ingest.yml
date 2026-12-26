@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "all | pending (only new squares)"
+        description: "all | pending (only new squares) | missing (places people reported)"
         required: false
         default: "all"
       dry:

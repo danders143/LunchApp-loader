@@ -35,6 +35,7 @@ import duckdb
 import checks
 import evidence
 import lists
+import lookup
 import score
 import tidy
 
@@ -128,12 +129,12 @@ def box(cells: list[dict]) -> tuple[float, float, float, float]:
     return min(a for a, _ in sw), min(b for _, b in sw), max(a for a, _ in sw) + SQUARE, max(b for _, b in sw) + SQUARE
 
 
-def address_points(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], rows: list[dict]) -> dict:
+def address_points(con: duckdb.DuckDBPyConnection, release: str, area: tuple, rows: list[dict]) -> dict:
     """Where the places' addresses are, from Overture's address map (about 40 countries)."""
     keys = {(k[0], k[2]) for r in rows if (k := tidy.address_key(r["address"], r["postcode"]))}
     if not keys:
         return {}
-    south, west, north, east = box(cells)
+    south, west, north, east = area
     con.execute("CREATE OR REPLACE TEMP TABLE wanted AS SELECT unnest(?) AS number, unnest(?) AS zip",
                 [[k[0] for k in keys], [k[1] for k in keys]])
     path = f"s3://{S3_BUCKET}/release/{release}/theme=addresses/type=address/*"
@@ -151,9 +152,31 @@ def clean(con: duckdb.DuckDBPyConnection, release: str, cells: list[dict], rows:
     """Corrects wrong spots and marks doubles. Returns the places another source also has."""
     near = checks.Near(listed)
     confirmed = {r["id"] for r in rows if near.has(checks.norm(r["name"]), r["lat"], r["lng"])}
-    points = optional("addresses", lambda: address_points(con, release, cells, rows)) or {}
+    points = optional("addresses", lambda: address_points(con, release, box(cells), rows)) or {}
     print(f"  {tidy.fix_spots(rows, points, confirmed)} moved to their address, {tidy.mark_doubles(rows)} doubles")
     return confirmed
+
+
+FAR = 0.35  # degrees around an area where its places' addresses may be
+
+
+def relocate(con: duckdb.DuckDBPyConnection, release: str, area: tuple) -> int:
+    """Puts places back at their own address before anything looks at the map around them. Foursquare had a food truck of
+    Woodland, Washington 18 miles away, so nothing confirmed it and its own town never showed it. Not for places that
+    OpenStreetMap has where they are."""
+    s, w, n, e = area
+    wide = (s - FAR, w - FAR, n + FAR, e + FAR)
+    near = (s - evidence.AROUND, w - evidence.AROUND, n + evidence.AROUND, e + evidence.AROUND)
+    rows = [r for r in evidence.rows_in(con, near, "all") if r["address"] and r["postcode"]]
+    points = address_points(con, release, wide, rows)
+    off = [r for r in rows if (at := points.get(tidy.address_key(r["address"], r["postcode"]))) and 2000 < tidy.meters((r["lat"], r["lng"]), at) < 80_000]
+    if not off:
+        return 0
+    seen = evidence.Near(evidence.fetch_osm(con, near))
+    moved = [(*points[tidy.address_key(r["address"], r["postcode"])], r["id"]) for r in off if not seen.find(checks.norm(r["name"]), r["lat"], r["lng"])]
+    if moved:
+        con.executemany("UPDATE src SET lat = ?, lng = ? WHERE id = ?", [(round(a, 6), round(b, 6), i) for a, b, i in moved])
+    return len(moved)
 
 
 # Central Tokyo has 114,000 food places in one square, and the free database holds about 700,000 in all.
@@ -189,7 +212,7 @@ def weigh(rows: list[dict], area: tuple, licenses: list[dict] | None, today: dt.
     """Sets each place's `score` (log odds that it's open) and `note` (why it's doubtful). See score.py."""
     signals = score.signals(rows, today)
     for r, x in zip(rows, signals):
-        r["score"], r["said"], r["doubted"], r["official"] = score.base(x), [], False, None
+        r["score"], r["said"], r["doubted"], r["official"] = score.base(x) + (score.ASKED if r.get("asked") else 0), [], False, None
 
     def add(source: str, found: list[dict] | None) -> None:
         by = {f["id"]: f for f in found or []}
@@ -205,7 +228,7 @@ def weigh(rows: list[dict], area: tuple, licenses: list[dict] | None, today: dt.
 
     add("chain", optional("chain", lambda: checks.check_chains(rows)))
     if licenses and any((r["region"] or "").endswith("OR") for r in rows):
-        add("olcc", optional("olcc", lambda: checks.check_olcc([r for r in rows if r["category"] != checks.GROCERY], licenses)))
+        add("olcc", optional("olcc", lambda: checks.check_olcc([r for r in rows if r["category"] not in checks.APART], licenses)))
     add("osm_gone", [{"id": r["id"], "result": "closed", "note": "OpenStreetMap lists it as closed."} for r in rows if r["osm_gone"]])
     for name, (where, _, _, note) in lists.LISTS.items():
         if lists.overlaps(area, where) and (found := optional(name, lambda: lists.fetch(name, area))):
@@ -242,7 +265,7 @@ KEEP = ("id", "name", "category", "basic_category", "confidence", "address", "lo
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["all", "pending"], default="all")
+    ap.add_argument("--mode", choices=["all", "pending", "missing"], default="all")
     ap.add_argument("--dry", action="store_true", help="score everything, write nothing, print what would show")
     args = ap.parse_args()
 
@@ -250,17 +273,7 @@ def main() -> int:
     release, before = releases()
     print(f"Overture releases: {release}, before it {before}")
 
-    cells = api.call({"action": "cells", "mode": args.mode})["cells"]
-    groups = blocks(cells)
-    print(f"{len(cells)} squares to sync, in {len(groups)} blocks")
-    if not cells:
-        return 0
-
     con, today = connect(), dt.date.today()
-    started = time.time()
-    evidence.read_places(con, release, before, [box(g) for g in groups])
-    print(f"Read {con.execute('SELECT count(*) FROM src').fetchone()[0]} places and who backs them in {time.time() - started:.0f}s")
-    licenses = optional("Oregon licenses", checks.fetch_olcc)
     fsq_on = False
     if token := os.environ.get("FSQ_TOKEN"):
         try:
@@ -268,6 +281,23 @@ def main() -> int:
             fsq_on = True
         except Exception as e:  # the message, never the token
             print(f"  Foursquare unavailable: {type(e).__name__}: {str(e).replace(token, '***')[:300]}", file=sys.stderr)
+    # What people told us is missing: found ones become `wanted`, and their squares wait to be loaded again.
+    if not args.dry:
+        lookup.answer(con, api, args.mode, release, today, fsq_on)
+
+    cells = api.call({"action": "cells", "mode": "all" if args.mode == "all" else "pending"})["cells"]
+    wanted = api.call({"action": "wanted"})["wanted"]
+    groups = blocks(cells)
+    print(f"{len(cells)} squares to sync, in {len(groups)} blocks")
+    if not cells:
+        return 0
+
+    started = time.time()
+    evidence.read_places(con, release, before, [box(g) for g in groups], [w["id"] for w in wanted])
+    print(f"Read {con.execute('SELECT count(*) FROM src').fetchone()[0]} places and who backs them in {time.time() - started:.0f}s")
+    licenses = optional("Oregon licenses", checks.fetch_olcc)
+    moved = [optional("addresses", lambda: relocate(con, release, box(g))) or 0 for g in groups]
+    print(f"{sum(moved)} places put back at their own address, miles away")
 
     background = concurrent.futures.ThreadPoolExecutor(1)
     failures, seen = 0, collections.Counter()
@@ -287,6 +317,9 @@ def main() -> int:
             have = {r["id"] for r in rows}
             grocers = tidy.groceries([r for r in evidence.rows_in(con, area, "groceries") if mine(r) and r["id"] not in have], markets)
             rows += grocers
+            have |= {r["id"] for r in rows}
+            rows += tidy.stops([r for r in evidence.rows_in(con, area, "stops") if mine(r) and r["id"] not in have])
+            rows += lookup.wanted_rows(wanted, rows, [r for r in evidence.rows_in(con, area, "all") if mine(r)] if wanted else [], mine)
             if fsq:
                 rows += [r for r in evidence.missing(rows, fsq, today) if mine(r)]
             clean(con, release, group, rows, listed + markets)
@@ -302,8 +335,8 @@ def main() -> int:
                 if r["same_as"] not in kept:
                     r["same_as"] = None
             rows = leave_out(rows)
-            shops = collections.Counter(score.verdict(r["score"]) for r in rows if r["category"] == checks.GROCERY and not r["same_as"])
-            print(f"  grocery stores: {dict(shops)}")
+            shops = collections.Counter(score.verdict(r["score"]) for r in rows if r["category"] in checks.APART and not r["same_as"])
+            print(f"  shops and gas stations: {dict(shops)}")
             print(f"  {sum(bool(r.get('added')) for r in rows)} of {new} restaurants added that only Foursquare's file has")
             tally = collections.Counter(score.verdict(r["score"]) for r in rows if not r["same_as"])
             seen += tally

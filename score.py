@@ -15,7 +15,7 @@ import json
 import math
 import os
 
-from checks import GROCERY
+from checks import APART
 from evidence import OWN, norm, points, years
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "weights.json")) as _f:
@@ -31,7 +31,7 @@ def share(found: int, of: int, usual: float, weight: int = 12) -> float:
 
 def known(rows: list[dict]) -> list[dict]:
     """The places that are surely open before asking the source in question."""
-    rows = [r for r in rows if r["category"] != GROCERY]  # the sources and weights are about restaurants
+    rows = [r for r in rows if r["category"] not in APART]  # the sources and weights are about restaurants
     sure = [r for r in rows if r["prev"] and len(r["backers"]) >= 3 and "meta" in r["backers"]]
     return sure if len(sure) >= 20 else [r for r in rows if r["prev"] and len(r["backers"]) >= 2]
 
@@ -102,6 +102,7 @@ def chance(z: float) -> float:
 # takes away 28% of all entries and 3% of the open places (Dec 2026); under 20% it would be 46% and 9%. 15% since Dec 22 2026.
 # The server has its own copy: private.listing_cuts.
 CUTS = {"closed": 0.04, "hidden": 0.15, "faded": 0.60}
+ASKED = 2.0  # somebody told us it was missing, and a free source has it (`lookup.py`). One report "It's open" counts 3.2.
 ADD = 0.75  # a restaurant that Overture doesn't have comes in from here
 
 
@@ -124,7 +125,7 @@ def judge_list(rows: list[dict], z: list[float], found: tuple[list, list], note:
     hits = [is_open.all(r["n"], r["lat"], r["lng"]) for r in rows]
     has = [bool(h) for h in hits]
     exact = lambda r, h: any(r["n"] in q["names"] for q in h)
-    sure = [(r, h) for r, h, v in zip(rows, has, z) if v > 2.5 and r["category"] != GROCERY]
+    sure = [(r, h) for r, h, v in zip(rows, has, z) if v > 2.5 and r["category"] not in APART]
     whole = Around([r for r, _ in sure], [h for _, h in sure], 0.3)
     out: list = []
     for r, h in zip(rows, hits):
@@ -134,7 +135,7 @@ def judge_list(rows: list[dict], z: list[float], found: tuple[list, list], note:
             out.append(("open", math.log(max(part, 0.3) / LISTED_BY_ACCIDENT), None, exact(r, h)))
         elif found[1] and (shut := gone.all(r["n"], r["lat"], r["lng"])):
             out.append(("closed", no - 2.0, note, exact(r, shut)))
-        elif r["category"] == GROCERY:  # a list of restaurants needn't have it
+        elif r["category"] in APART:  # a list of restaurants needn't have it
             out.append(None)
         else:  # most known places around are on it, or it says nothing
             out.append(("missing", no, None, False) if part > 0.4 else None)
